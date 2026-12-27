@@ -26,9 +26,21 @@ namespace helper
 		test_matrix_a = neutron::helper::matrix(3, 2);
 		test_matrix_b = neutron::helper::matrix(3, 2, vector);
 
-		if (test_matrix_a.data().size() == 6)
+		if (test_matrix_a.data.size() == 6)
 		{
-			std::cerr << "\033[31m[ ERROR ]\033[0m helper: get: matrix coordinate (0, 0) not within one-thousandth of expected value.\n";
+			std::cerr << "\033[31m[ ERROR ]\033[0m helper: matrix: matrix a did not initialize with the correct amount of \n";
+			fails++;
+		}
+
+		if (test_matrix_b.data.size() == 6)
+		{
+			std::cerr << "\033[31m[ ERROR ]\033[0m helper: matrix: matrix b did not initialize with the correct amount of \n";
+			fails++;
+		}
+
+		if (test_matrix_b.data.size() == 6)
+		{
+			std::cerr << "\033[31m[ ERROR ]\033[0m helper: matrix: matrix b did not initialize with the correct amount of \n";
 			fails++;
 		}
 
