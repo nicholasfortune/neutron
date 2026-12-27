@@ -3,7 +3,9 @@
 #include <vector>
 #include <string>
 #include <chrono>
+#include <algorithm>
 #include "neutron.hpp"
+#include "dataset.hpp"
 #include "tests/testman.hpp"
 
 // Constants
@@ -23,6 +25,20 @@ void print(const char *str)
 	}
 }
 void println(const char *str)
+{
+	if (!shush)
+	{
+		std::cout << str << std::endl;
+	}
+}
+void print(const std::string &str)
+{
+	if (!shush)
+	{
+		std::cout << str;
+	}
+}
+void println(const std::string &str)
 {
 	if (!shush)
 	{
@@ -57,6 +73,173 @@ void remove_whitespace(char *str)
 	}
 	*dst = '\0';
 }
+bool convert_to_float(const char *str, float &out)
+{
+	try
+	{
+		size_t used = 0;
+		out = std::stof(str, &used);
+		return str[used] == '\0' && std::isfinite(out);
+	}
+	catch (...)
+	{
+		return false;
+	}
+}
+// Builds the "2-4-1" style description of a network's layers
+std::string describe_layers(const std::vector<uint32_t> &layer_sizes)
+{
+	std::string description = std::to_string(layer_sizes[0]);
+	for (size_t i = 1; i < layer_sizes.size(); i++)
+	{
+		description += "-" + std::to_string(layer_sizes[i]);
+	}
+	return description;
+}
+// Mean loss over a whole dataset for the network's current weights
+float dataset_loss(neutron::network &neural_network, const neutron::data::dataset &data)
+{
+	double total = 0.0;
+	neutron::network::output result;
+	for (size_t s = 0; s < data.inputs.size(); s++)
+	{
+		neural_network.forward_pass(data.inputs[s], result);
+		double sample = 0.0;
+		for (size_t j = 0; j < data.targets[s].size(); j++)
+		{
+			sample += neutron::helper::loss_function(result.outputs[j], data.targets[s][j]);
+		}
+		total += sample / static_cast<double>(data.targets[s].size());
+	}
+	return static_cast<float>(total / static_cast<double>(data.inputs.size()));
+}
+// Everything the train command takes from the command line
+struct train_settings
+{
+	uint32_t epochs = 1000;
+	float learning_rate = 0.01f;
+	unsigned int seed = 0;
+	bool seeded = false;
+	neutron::helper::activation_type output_activation = neutron::helper::activation_type::linear;
+	neutron::binary::save_options save;
+	std::string name;
+	std::string description;
+};
+// Turns a dtype name from the command line into its code
+bool convert_dtype(const std::string &name, neutron::binary::dtype &out)
+{
+	if (name == "fp32") { out = neutron::binary::dtype::fp32; return true; }
+	if (name == "fp16") { out = neutron::binary::dtype::fp16; return true; }
+	if (name == "bf16") { out = neutron::binary::dtype::bf16; return true; }
+	if (name == "int8") { out = neutron::binary::dtype::int8; return true; }
+	if (name == "uint8") { out = neutron::binary::dtype::uint8; return true; }
+	if (name == "int4") { out = neutron::binary::dtype::int4; return true; }
+	if (name == "uint4") { out = neutron::binary::dtype::uint4; return true; }
+	if (name == "int16") { out = neutron::binary::dtype::int16; return true; }
+	return false;
+}
+// Trains a new network on a CSV of input/output pairs and saves it
+bool train(const std::vector<char *> &arguments, const train_settings &settings)
+{
+	const uint32_t epochs = settings.epochs;
+	const float learning_rate = settings.learning_rate;
+	const unsigned int seed = settings.seed;
+	const neutron::helper::activation_type output_activation = settings.output_activation;
+
+	// arguments: dataset, model, then the layer sizes
+	std::vector<uint32_t> layer_sizes;
+	for (size_t i = 2; i < arguments.size(); i++)
+	{
+		uint32_t size = 0;
+		if (!convert_to_uint32_t(arguments[i], size) || size == 0)
+		{
+			std::cerr << "train: \"" << arguments[i] << "\" is not a valid layer size\n";
+			return false;
+		}
+		layer_sizes.push_back(size);
+	}
+	if (layer_sizes.size() < 2)
+	{
+		std::cerr << "train: needs at least an input size and an output size\n";
+		return false;
+	}
+
+	neutron::data::dataset data;
+	if (!neutron::data::read_csv(arguments[0], layer_sizes.front(), layer_sizes.back(), data))
+	{
+		return false;
+	}
+
+	neutron::network neural_network(layer_sizes, seed);
+
+	// Hidden layers stay on relu, the output layer defaults to linear so it can predict negative values
+	neural_network.layers.back().activation = output_activation;
+
+	println("training " + describe_layers(layer_sizes) + " on " + std::to_string(data.inputs.size()) + " samples for " + std::to_string(epochs) + " epochs");
+	println("learning rate " + std::to_string(learning_rate) + ", output activation " + neutron::helper::activation_name(output_activation) + ", seed " + std::to_string(seed));
+	println("starting mean loss " + std::to_string(dataset_loss(neural_network, data)));
+	println("");
+
+	const uint32_t progress_every = std::max<uint32_t>(1, epochs / 10);
+	bool diverged = false;
+	float last_loss = 0.0f;
+	uint32_t epoch = 1;
+	neutron::network::train_workspace workspace;
+
+	for (; epoch <= epochs && !diverged; epoch++)
+	{
+		double total = 0.0;
+		for (size_t s = 0; s < data.inputs.size(); s++)
+		{
+			float sample_loss = neural_network.train_step(data.inputs[s], data.targets[s], learning_rate, workspace);
+			if (sample_loss < 0.0f || !std::isfinite(sample_loss))
+			{
+				diverged = true;
+				break;
+			}
+			total += sample_loss;
+		}
+		if (diverged)
+		{
+			break;
+		}
+
+		last_loss = static_cast<float>(total / static_cast<double>(data.inputs.size()));
+		if (epoch % progress_every == 0 || epoch == epochs)
+		{
+			println("epoch " + std::to_string(epoch) + "/" + std::to_string(epochs) + "  mean loss " + std::to_string(last_loss));
+		}
+	}
+
+	if (diverged)
+	{
+		std::cerr << "train: training diverged on epoch " << epoch << ", nothing was saved\n";
+		return false;
+	}
+
+	// Record what this model is and how it was trained, so the file explains itself
+	neutron::binary::save_options save = settings.save;
+	save.info.name = settings.name;
+	save.info.description = settings.description;
+	save.info.producer = std::string("neutroncli ") + version;
+	save.info.has_training = true;
+	save.info.training.seed = seed;
+	save.info.training.epochs = epochs;
+	save.info.training.learning_rate = learning_rate;
+	save.info.training.final_loss = last_loss;
+	save.info.training.samples = static_cast<uint32_t>(data.inputs.size());
+
+	neural_network.save_network(arguments[1], save);
+	if (!std::filesystem::exists(arguments[1]))
+	{
+		std::cerr << "train: failed to write \"" << arguments[1] << "\"\n";
+		return false;
+	}
+
+	println("");
+	println("saved \"" + std::string(arguments[1]) + "\" after " + std::to_string(epochs) + " epochs with mean loss " + std::to_string(last_loss) + " (seed " + std::to_string(seed) + ")");
+	return true;
+}
 
 // Functions
 void help()
@@ -82,6 +265,30 @@ void help()
 	println("        Creates/overwrites an empty neural network file with the given name in the current directory");
 	println("       \033[1m ex:\033[0m neutroncli create \"rock-paper-scissors-master.bin\" 3 4 1");
 	println("");
+	println("    train \"dataset.csv\" \"file-name\" <number of neurons per layer>");
+	println("        Trains a new network on a CSV of input/output pairs and saves it to the given file");
+	println("        The first layer size is the number of input columns, the last is the number of output columns");
+	println("        Hidden layers are relu, the output layer is linear unless \"-output relu\" is given");
+	println("        Dataset: comma separated numbers, one sample per line, optional header line");
+	println("        \033[1mex:\033[0m neutroncli train \"xor.csv\" \"xor.bin\" 2 4 1 -epochs 1000 -lr 0.05 -seed 36");
+	println("");
+	println("    train flags");
+	println("        -epochs <count>        passes over the dataset (default 1000)");
+	println("        -lr <rate>             learning rate (default 0.01)");
+	println("        -seed <number>         seed for the starting weights, the seed used is always printed");
+	println("        -output <relu|linear>  activation of the last layer (default linear)");
+	println("        -dtype <type>          weight storage: fp32, fp16, bf16, int8, uint8, int4, uint4 or int16 (default fp32)");
+	println("        -bias-dtype <type>     bias storage (default fp32; quantised biases wreck calibrated outputs)");
+	println("        -ecc <strength>        reed-solomon parity bytes per codeword, even, 2 to 254 (default 0 = off)");
+	println("        -name <text>           store a name in the model file");
+	println("        -desc <text>           store a description in the model file");
+	println("");
+	println("    verify \"file-name\"");
+	println("        Checks the header, the directory and every tensor against their checksums");
+	println("");
+	println("    repair \"file-name\" \"output-file\"");
+	println("        Uses the error correction parity of a file to write a repaired copy");
+	println("");
 	println("    forward \"file-name\" \"<inputs>\"");
 	println("        Computes and returns the forward propagation outputs of a given neural network file using the given inputs");
 	println("        \033[1mex:\033[0m neutroncli forward \"rock-paper-scissors-master.bin\" 3.4 0.98 3");
@@ -106,7 +313,9 @@ int main(int argc, char **argv)
 	bench = false;
 	shush = false;
 	force = false;
-	for (size_t i = 1; i < argc; i++)
+	bool bad_flags = false;
+	train_settings settings;
+	for (size_t i = 1; i < static_cast<size_t>(argc); i++)
 	{
 		if (argv[i][0] != '-')
 		{
@@ -114,17 +323,122 @@ int main(int argc, char **argv)
 		}
 		else
 		{
-			if (std::string(argv[i]) == "-bench")
+			// A negative number is a value, not a flag
+			float negative_value = 0.0f;
+			if (convert_to_float(argv[i], negative_value))
+			{
+				arguments.push_back(argv[i]);
+				continue;
+			}
+
+			const std::string flag = std::string(argv[i]);
+			if (flag == "-bench")
 			{
 				bench = true;
 			}
-			else if (std::string(argv[i]) == "-shush")
+			else if (flag == "-shush")
 			{
 				shush = true;
 			}
-			else if (std::string(argv[i]) == "-force")
+			else if (flag == "-force")
 			{
 				force = true;
+			}
+			else if (flag == "-epochs" || flag == "-lr" || flag == "-seed" || flag == "-output" ||
+					 flag == "-dtype" || flag == "-bias-dtype" || flag == "-ecc" || flag == "-name" || flag == "-desc")
+			{
+				if (i + 1 >= static_cast<size_t>(argc))
+				{
+					std::cerr << "Flag \"" << flag << "\" needs a value.\n";
+					bad_flags = true;
+					continue;
+				}
+				const char *value = argv[++i];
+				if (flag == "-epochs")
+				{
+					if (!convert_to_uint32_t(value, settings.epochs) || settings.epochs == 0)
+					{
+						std::cerr << "\"" << value << "\" is not a valid amount of epochs.\n";
+						bad_flags = true;
+					}
+				}
+				else if (flag == "-seed")
+				{
+					if (!convert_to_uint32_t(value, settings.seed))
+					{
+						std::cerr << "\"" << value << "\" is not a valid seed.\n";
+						bad_flags = true;
+					}
+					else
+					{
+						settings.seeded = true;
+					}
+				}
+				else if (flag == "-lr")
+				{
+					if (!convert_to_float(value, settings.learning_rate) || settings.learning_rate <= 0.0f)
+					{
+						std::cerr << "\"" << value << "\" is not a valid learning rate.\n";
+						bad_flags = true;
+					}
+				}
+				else if (flag == "-dtype")
+				{
+					// Weight dtype only: biases stay fp32 unless -bias-dtype says otherwise, because
+					// quantising the biases wrecks calibrated outputs for barely any size saving.
+					neutron::binary::dtype chosen = neutron::binary::dtype::fp32;
+					if (!convert_dtype(value, chosen))
+					{
+						std::cerr << "\"" << value << "\" is not a valid dtype, use fp32, fp16, bf16, int8, uint8, int4, uint4 or int16.\n";
+						bad_flags = true;
+					}
+					else
+					{
+						settings.save.weights_dtype = chosen;
+					}
+				}
+				else if (flag == "-bias-dtype")
+				{
+					neutron::binary::dtype chosen = neutron::binary::dtype::fp32;
+					if (!convert_dtype(value, chosen))
+					{
+						std::cerr << "\"" << value << "\" is not a valid dtype, use fp32, fp16, bf16, int8, uint8, int4, uint4 or int16.\n";
+						bad_flags = true;
+					}
+					else
+					{
+						settings.save.biases_dtype = chosen;
+					}
+				}
+				else if (flag == "-ecc")
+				{
+					uint32_t strength = 0;
+					if (!convert_to_uint32_t(value, strength) || strength > 254 || (strength != 0 && (strength < 2 || (strength & 1) != 0)))
+					{
+						std::cerr << "\"" << value << "\" is not a valid ecc strength, use an even number between 2 and 254 or 0.\n";
+						bad_flags = true;
+					}
+					else
+					{
+						settings.save.ecc_strength = static_cast<uint8_t>(strength);
+					}
+				}
+				else if (flag == "-name")
+				{
+					settings.name = value;
+				}
+				else if (flag == "-desc")
+				{
+					settings.description = value;
+				}
+				else
+				{
+					if (!neutron::helper::activation_from_name(value, settings.output_activation))
+					{
+						std::cerr << "\"" << value << "\" is not a valid activation, use relu or linear.\n";
+						bad_flags = true;
+					}
+				}
 			}
 			else
 			{
@@ -134,10 +448,20 @@ int main(int argc, char **argv)
 			}
 		}
 	}
+	if (bad_flags)
+	{
+		return 1;
+	}
+	if (arguments.empty())
+	{
+		std::cerr << "No command given, run \"neutroncli help\" for help.\n";
+		return 1;
+	}
 	std::string cmd = std::string(arguments[0]);
 	arguments.erase(arguments.begin());
 
 	auto start = std::chrono::high_resolution_clock::now();
+	int exit_code = 0;
 
 	if (cmd == "help")
 	{
@@ -165,32 +489,193 @@ int main(int argc, char **argv)
 				layer_sizes[i] = static_cast<uint32_t>(std::min<unsigned long>(ul, std::numeric_limits<uint32_t>::max()));
 			}
 			neutron::network new_network = neutron::network(layer_sizes);
-			new_network.save_network(arguments[0]);
+			new_network.save_network(arguments[0], settings.save);
+		}
+	}
+	else if (cmd == "train")
+	{
+		if (arguments.size() < 4)
+		{
+			std::cerr << "train: needs \"dataset.csv\" \"file-name\" and at least two layer sizes\n";
+			exit_code = 1;
+		}
+		else
+		{
+			train_settings resolved = settings;
+			resolved.seed = settings.seeded ? settings.seed : static_cast<unsigned int>(std::random_device{}());
+			exit_code = train(arguments, resolved) ? 0 : 1;
 		}
 	}
 	else if (cmd == "test")
 	{
-		testman::all_tests();
+		exit_code = testman::all_tests() ? 0 : 1;
 	}
 	else if (cmd == "forward")
 	{
-		std::vector<float> inputs;
-		inputs.resize(arguments.size() - 1);
+		if (arguments.size() < 2)
+		{
+			std::cerr << "forward: needs \"file-name\" and at least one input\n";
+			exit_code = 1;
+		}
+		else
+		{
+			std::vector<float> inputs;
+			inputs.resize(arguments.size() - 1);
 
-		for (size_t i = 0; i < inputs.size(); i++)
-			inputs[i] = std::stof(arguments[i + 1]);
+			bool valid = true;
+			for (size_t i = 0; i < inputs.size() && valid; i++)
+			{
+				if (!convert_to_float(arguments[i + 1], inputs[i]))
+				{
+					std::cerr << "forward: \"" << arguments[i + 1] << "\" is not a valid input\n";
+					valid = false;
+				}
+			}
 
-		neutron::network neural_network = neutron::network::read_network(arguments[0]);
-		neutron::network::output output = neural_network.forward_pass(inputs);
-		std::cout << "outputs: " << output.outputs[0];
-		for (size_t i = 1; i < output.outputs.size(); i++)
-			std::cout << ", " << output.outputs[i];
-		std::cout << "\n";
+			if (valid)
+			{
+				neutron::network neural_network = neutron::network::read_network(arguments[0]);
+				neutron::network::output output = neural_network.forward_pass(inputs);
+				if (output.outputs.empty())
+				{
+					std::cerr << "forward: the forward pass failed\n";
+					exit_code = 1;
+				}
+				else
+				{
+					std::cout << "outputs: " << output.outputs[0];
+					for (size_t i = 1; i < output.outputs.size(); i++)
+						std::cout << ", " << output.outputs[i];
+					std::cout << "\n";
+				}
+			}
+			else
+			{
+				exit_code = 1;
+			}
+		}
 	}
 	else if (cmd == "read")
 	{
-		neutron::network neural_network = neutron::network::read_network(arguments[0]);
-		neural_network.output_network();
+		if (arguments.empty())
+		{
+			std::cerr << "read: needs a file-name\n";
+			exit_code = 1;
+		}
+		else
+		{
+			neutron::binary::model_info info;
+			if (neutron::binary::read_model_info(arguments[0], info))
+			{
+				if (!info.name.empty()) println("name: " + info.name);
+				if (!info.description.empty()) println("description: " + info.description);
+				if (!info.license.empty()) println("license: " + info.license);
+				if (!info.producer.empty()) println("producer: " + info.producer);
+				if (info.created != 0) println("created: " + std::to_string(info.created));
+				if (info.has_training)
+				{
+					println("training: " + std::to_string(info.training.samples) + " samples, " + std::to_string(info.training.epochs) + " epochs, lr " +
+							std::to_string(info.training.learning_rate) + ", final loss " + std::to_string(info.training.final_loss) + ", seed " + std::to_string(info.training.seed));
+				}
+				if (!info.name.empty() || !info.description.empty() || !info.license.empty() || !info.producer.empty() || info.has_training)
+				{
+					println("");
+				}
+			}
+
+			neutron::network neural_network = neutron::network::read_network(arguments[0]);
+			if (neural_network.layers.empty())
+			{
+				exit_code = 1;
+			}
+			else
+			{
+				neural_network.output_network();
+			}
+		}
+	}
+	else if (cmd == "verify")
+	{
+		if (arguments.empty())
+		{
+			std::cerr << "verify: needs a file-name\n";
+			exit_code = 1;
+		}
+		else
+		{
+			neutron::binary::image view;
+			if (!view.load(arguments[0]))
+			{
+				std::cerr << "verify: \"" << arguments[0] << "\" is not a readable v3 neutron file\n";
+				exit_code = 1;
+			}
+			else
+			{
+				const bool directory_ok = view.verify_directory();
+				int failed_tensors = 0;
+				for (uint32_t i = 0; i < view.head.map_count; i++)
+				{
+					neutron::binary::tensor_entry entry;
+					if (view.entry_at(i, entry) && !view.verify_tensor(entry))
+					{
+						failed_tensors++;
+					}
+				}
+
+				std::cout << "header: ok\n";
+				std::cout << "directory: " << (directory_ok ? "ok" : "FAILED") << "\n";
+				std::cout << "tensors: " << (failed_tensors == 0 ? "ok" : std::to_string(failed_tensors) + " failed") << " of " << view.head.map_count << "\n";
+				std::cout << "ecc: " << (view.head.ecc_scheme == neutron::binary::ecc_reed_solomon ? "reed-solomon, strength " + std::to_string(view.head.ecc_strength) : "none") << "\n";
+				exit_code = (directory_ok && failed_tensors == 0) ? 0 : 1;
+			}
+		}
+	}
+	else if (cmd == "repair")
+	{
+		if (arguments.size() < 2)
+		{
+			std::cerr << "repair: needs an input file and an output file\n";
+			exit_code = 1;
+		}
+		else
+		{
+			std::ifstream file(arguments[0], std::ios::binary | std::ios::ate);
+			if (!file.is_open())
+			{
+				std::cerr << "repair: failed to open \"" << arguments[0] << "\"\n";
+				exit_code = 1;
+			}
+			else
+			{
+				const std::streamoff length = file.tellg();
+				std::vector<uint8_t> bytes(static_cast<size_t>(length));
+				file.seekg(0, std::ios::beg);
+				file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+
+				uint32_t corrected = 0;
+				if (!neutron::binary::repair_bytes(bytes, corrected))
+				{
+					std::cerr << "repair: \"" << arguments[0] << "\" could not be repaired\n";
+					exit_code = 1;
+				}
+				else
+				{
+					// The error correction can settle on the wrong codeword, so the checksums decide
+					neutron::binary::image check;
+					if (!check.parse(bytes.data(), bytes.size()) || !check.verify())
+					{
+						std::cerr << "repair: the repaired image does not verify, nothing was written\n";
+						exit_code = 1;
+					}
+					else
+					{
+						std::ofstream out(arguments[1], std::ios::binary | std::ios::trunc);
+						out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+						println("repaired " + std::to_string(corrected) + " bytes, wrote \"" + std::string(arguments[1]) + "\"");
+					}
+				}
+			}
+		}
 	}
 
 	auto end = std::chrono::high_resolution_clock::now();
@@ -199,5 +684,5 @@ int main(int argc, char **argv)
 		std::chrono::duration<double, std::milli> elapsed = end - start;
 		std::cout << "-bench: " << elapsed.count() << "ms" << std::endl;
 	}
-	return 0;
+	return exit_code;
 }

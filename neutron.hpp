@@ -10,6 +10,20 @@
 #include <random>
 #include <string_view>
 #include <cmath>
+#include <cctype>
+#include <string>
+#include <cstring>
+#include <algorithm>
+
+// SIMD for the dot product in the forward pass, when the target has it. Everything SIMD is behind
+// these guards and the scalar fallback in helper::dot, so other targets still get plain C++.
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
 
 namespace neutron
 {
@@ -20,6 +34,84 @@ namespace neutron
 		{
 			return std::normal_distribution<float>(0.0f, std::sqrt(2.0f / fan_in))(gen);
 		}
+		// Dot product of two equal length rows: the inner loop of the forward pass. On a build with
+		// AVX2, SSE2 or NEON this runs on the SIMD unit, otherwise it is the plain scalar loop.
+		// SIMD adds the lanes in a different order to the scalar loop, so the two can differ in the
+		// last bits: stay on one build when comparing outputs bit for bit.
+#if defined(__AVX2__)
+		inline float dot(const float *left, const float *right, size_t count)
+		{
+			__m256 total8 = _mm256_setzero_ps();
+			size_t i = 0;
+			for (; i + 8 <= count; i += 8)
+			{
+#if defined(__FMA__)
+				total8 = _mm256_fmadd_ps(_mm256_loadu_ps(left + i), _mm256_loadu_ps(right + i), total8);
+#else
+				total8 = _mm256_add_ps(total8, _mm256_mul_ps(_mm256_loadu_ps(left + i), _mm256_loadu_ps(right + i)));
+#endif
+			}
+
+			__m128 total4 = _mm_add_ps(_mm256_castps256_ps128(total8), _mm256_extractf128_ps(total8, 1));
+			total4 = _mm_add_ps(total4, _mm_movehl_ps(total4, total4));
+			total4 = _mm_add_ss(total4, _mm_shuffle_ps(total4, total4, 1));
+
+			float total = _mm_cvtss_f32(total4);
+			for (; i < count; i++)
+			{
+				total += left[i] * right[i];
+			}
+			return total;
+		}
+#elif defined(__SSE2__)
+		inline float dot(const float *left, const float *right, size_t count)
+		{
+			__m128 total4 = _mm_setzero_ps();
+			size_t i = 0;
+			for (; i + 4 <= count; i += 4)
+			{
+				total4 = _mm_add_ps(total4, _mm_mul_ps(_mm_loadu_ps(left + i), _mm_loadu_ps(right + i)));
+			}
+
+			total4 = _mm_add_ps(total4, _mm_movehl_ps(total4, total4));
+			total4 = _mm_add_ss(total4, _mm_shuffle_ps(total4, total4, 1));
+
+			float total = _mm_cvtss_f32(total4);
+			for (; i < count; i++)
+			{
+				total += left[i] * right[i];
+			}
+			return total;
+		}
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+		inline float dot(const float *left, const float *right, size_t count)
+		{
+			float32x4_t total4 = vdupq_n_f32(0.0f);
+			size_t i = 0;
+			for (; i + 4 <= count; i += 4)
+			{
+				total4 = vmlaq_f32(total4, vld1q_f32(left + i), vld1q_f32(right + i));
+			}
+
+			const float32x2_t pair = vadd_f32(vget_low_f32(total4), vget_high_f32(total4));
+			float total = vget_lane_f32(pair, 0) + vget_lane_f32(pair, 1);
+			for (; i < count; i++)
+			{
+				total += left[i] * right[i];
+			}
+			return total;
+		}
+#else
+		inline float dot(const float *left, const float *right, size_t count)
+		{
+			float total = 0.0f;
+			for (size_t i = 0; i < count; i++)
+			{
+				total += left[i] * right[i];
+			}
+			return total;
+		}
+#endif
 		float activation_function(float input)
 		{
 			return std::max(0.0f, input);
@@ -35,6 +127,58 @@ namespace neutron
 				return 0.0f;
 			}
 		}
+		// Passes the value through untouched, so outputs are not clamped to zero
+		float linear_activation(float input)
+		{
+			return input;
+		}
+		float linear_activation_derivative(float)
+		{
+			return 1.0f;
+		}
+		// Stored in .neu files as these codes, so they must never be renumbered
+		enum class activation_type : uint32_t
+		{
+			relu = 0,
+			linear = 1
+		};
+		using activation_fn = float (*)(float);
+		// Picks the activation functions for a stored activation code
+		activation_fn activation_for(activation_type type)
+		{
+			return (type == activation_type::linear) ? linear_activation : activation_function;
+		}
+		activation_fn activation_derivative_for(activation_type type)
+		{
+			return (type == activation_type::linear) ? linear_activation_derivative : activation_function_derivative;
+		}
+		// The canonical name of an activation, for messages and command line output
+		const char *activation_name(activation_type type)
+		{
+			return (type == activation_type::linear) ? "linear" : "relu";
+		}
+		// Picks an activation from its name, ignoring case. Text belongs at the edges (flags, messages),
+		// never in the forward or backward pass, where the code is carried as an integer and resolved once.
+		bool activation_from_name(const std::string &name, activation_type &out)
+		{
+			std::string lowered = name;
+			for (char &character : lowered)
+			{
+				character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+			}
+
+			if (lowered == "relu")
+			{
+				out = activation_type::relu;
+				return true;
+			}
+			if (lowered == "linear")
+			{
+				out = activation_type::linear;
+				return true;
+			}
+			return false;
+		}
 		float loss_function(float y_hat, float y)
 		{
 			return ((y_hat - y) * (y_hat - y)) / 2;
@@ -42,6 +186,17 @@ namespace neutron
 		float loss_function_gradient(float y_hat, float y, float activation_derivative_of_z)
 		{
 			return (y_hat - y) * activation_derivative_of_z;
+		}
+		// Returns `count` values starting at `start`, or an empty array when the range runs past the end
+		std::vector<float> slice(const std::vector<float> &values, size_t start, size_t count)
+		{
+			if (start > values.size() || count > values.size() - start)
+			{
+				std::cerr << "helper: slice: range " << start << " + " << count << " is out of bounds for an array of " << values.size() << " elements\n";
+				return {};
+			}
+
+			return std::vector<float>(values.begin() + start, values.begin() + start + count);
 		}
 		class matrix
 		{
@@ -65,7 +220,7 @@ namespace neutron
 					return result;
 				}
 
-				matrix() = default;
+				matrix() : rows(0), columns(0) {}
 
 				// Makes a new matrix with the given dimensions
 				matrix(uint32_t r, uint32_t c) : rows(r), columns(c), data(r * c, 0.0f) {}
@@ -146,355 +301,1971 @@ namespace neutron
 					}
 					return result;
 				}
+				// Returns the outer product of two vectors as an (a.size() x b.size()) matrix
+				static matrix outer(const std::vector<float> &a, const std::vector<float> &b)
+				{
+					matrix result(static_cast<uint32_t>(a.size()), static_cast<uint32_t>(b.size()));
+					for (size_t r = 0; r < a.size(); r++)
+					{
+						for (size_t c = 0; c < b.size(); c++)
+						{
+							result.data[r * b.size() + c] = a[r] * b[c];
+						}
+					}
+					return result;
+				}
 		};
 	}
 
+	/*
+		.neu version 3 file format.
+
+		Layout (all little-endian):
+			header        64 bytes at offset 0
+			tensor map    map_count x 48 bytes at map_offset, followed directly by
+			metadata      meta_size bytes of tag/length records at meta_offset
+			tensor data   one block per map entry, each at its own alignment
+			ecc parity    optional, trailing at ecc_offset, covering [0, ecc_offset)
+
+		Every byte is covered by exactly one CRC-32: header_crc32 covers the header with its
+		own field zeroed, map_crc32 covers the map plus the metadata, and every tensor entry
+		carries the CRC of its own data block including its padding.
+	*/
 	namespace binary
 	{
-		struct header
+		constexpr uint16_t header_bytes = 64;
+		constexpr uint16_t tensor_entry_bytes = 48;
+		constexpr uint32_t format_version = 300; // 3.00
+		constexpr uint32_t format_magic = 0x3355454E; // "NEU3"
+		constexpr uint64_t default_alignment = 4;
+
+		// Data types. The codes are written to files, so never renumber them.
+		enum class dtype : uint8_t
 		{
-			uint32_t version;
-			uint32_t blocks;
-			std::vector<uint32_t> block_sizes;
-			uint32_t config_size;
-			std::vector<uint32_t> config_data;
+			fp32 = 0,
+			fp16 = 1,
+			bf16 = 2,
+			int8 = 3,
+			uint8 = 4,
+			int4 = 5,
+			uint4 = 6,
+			int16 = 7
 		};
 
-		// Versatile insert/overwrite function for writing data to filesystems
-		void insert_bytes(char *location, std::streampos position, size_t old_data_size, const char *data, size_t data_size)
+		// What a tensor entry holds
+		enum class role : uint8_t
 		{
-			// Open file
-			std::fstream file(location, std::ios::in | std::ios::out | std::ios::binary);
-			if (!file.is_open())
+			weights = 0,
+			biases = 1
+		};
+
+		// ---------- little-endian field helpers ----------
+
+		inline uint16_t get_u16(const uint8_t *bytes)
+		{
+			return static_cast<uint16_t>(bytes[0] | (static_cast<uint16_t>(bytes[1]) << 8));
+		}
+		inline uint32_t get_u32(const uint8_t *bytes)
+		{
+			return static_cast<uint32_t>(bytes[0]) | (static_cast<uint32_t>(bytes[1]) << 8) |
+				   (static_cast<uint32_t>(bytes[2]) << 16) | (static_cast<uint32_t>(bytes[3]) << 24);
+		}
+		inline uint64_t get_u64(const uint8_t *bytes)
+		{
+			return static_cast<uint64_t>(get_u32(bytes)) | (static_cast<uint64_t>(get_u32(bytes + 4)) << 32);
+		}
+		inline void put_u16(uint8_t *bytes, uint16_t value)
+		{
+			bytes[0] = static_cast<uint8_t>(value);
+			bytes[1] = static_cast<uint8_t>(value >> 8);
+		}
+		inline void put_u32(uint8_t *bytes, uint32_t value)
+		{
+			bytes[0] = static_cast<uint8_t>(value);
+			bytes[1] = static_cast<uint8_t>(value >> 8);
+			bytes[2] = static_cast<uint8_t>(value >> 16);
+			bytes[3] = static_cast<uint8_t>(value >> 24);
+		}
+		inline void put_u64(uint8_t *bytes, uint64_t value)
+		{
+			put_u32(bytes, static_cast<uint32_t>(value));
+			put_u32(bytes + 4, static_cast<uint32_t>(value >> 32));
+		}
+		inline float get_f32(const uint8_t *bytes)
+		{
+			const uint32_t bits = get_u32(bytes);
+			float value = 0.0f;
+			std::memcpy(&value, &bits, sizeof(float));
+			return value;
+		}
+		inline void put_f32(uint8_t *bytes, float value)
+		{
+			uint32_t bits = 0;
+			std::memcpy(&bits, &value, sizeof(float));
+			put_u32(bytes, bits);
+		}
+
+		// ---------- CRC-32 (ISO-HDLC) ----------
+		// The default is slicing-by-8: 8 KB of tables and eight lookups per eight bytes, which is what
+		// makes saving and loading fast. Define NEUTRON_SMALL_CRC to build the nibble version instead,
+		// which is far slower but needs only 64 bytes of ROM.
+
+#ifdef NEUTRON_SMALL_CRC
+		inline uint32_t crc32(const uint8_t *data, size_t length, uint32_t seed = 0)
+		{
+			static const uint32_t table[16] = {
+				0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+				0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+				0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+				0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu};
+
+			uint32_t crc = ~seed;
+			for (size_t i = 0; i < length; i++)
 			{
-				std::cerr << "read_block: failed to open \"" << location << "\".\n";
-				return;
+				crc ^= data[i];
+				crc = (crc >> 4) ^ table[crc & 0x0F];
+				crc = (crc >> 4) ^ table[crc & 0x0F];
 			}
-
-			// Move to end to get file size
-			file.seekg(0, std::ios::end);
-			std::streampos sp = file.tellg();
-			if (sp == -1)
+			return ~crc;
+		}
+#else
+		namespace detail
+		{
+			// Built at compile time, so this is read-only data with no start-up cost
+			struct crc32_tables
 			{
-				std::cerr << "insert_bytes: tellg failed\n";
-				return;
-			}
+				uint32_t t[8][256];
 
-			size_t file_size = static_cast<size_t>(sp);
-
-			if (position < 0 || static_cast<size_t>(position) + old_data_size > file_size)
-			{
-				std::cerr << "insert_bytes: position + old_data_size exceeds file size\n";
-				return;
-			}
-
-			// Calculate tail size
-			size_t tail_size = file_size - (static_cast<size_t>(position) + old_data_size);
-
-			// Read tail if there is any
-			std::vector<char> tail;
-			if (tail_size > 0)
-			{
-				tail.resize(tail_size);
-				file.seekg(position + static_cast<std::streamoff>(old_data_size), std::ios::beg);
-				file.read(tail.data(), static_cast<std::streamsize>(tail_size));
-				if (!file)
+				constexpr crc32_tables() : t{}
 				{
-					std::cerr << "insert_bytes: read tail failed\n";
-					return;
+					for (uint32_t i = 0; i < 256; i++)
+					{
+						uint32_t c = i;
+						for (int bit = 0; bit < 8; bit++)
+						{
+							c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+						}
+						t[0][i] = c;
+					}
+					for (int k = 1; k < 8; k++)
+					{
+						for (uint32_t i = 0; i < 256; i++)
+						{
+							t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xFF];
+						}
+					}
+				}
+			};
+			inline constexpr crc32_tables crc32_table{};
+		}
+
+		inline uint32_t crc32(const uint8_t *data, size_t length, uint32_t seed = 0)
+		{
+			const detail::crc32_tables &table = detail::crc32_table;
+			uint32_t crc = ~seed;
+			while (length >= 8)
+			{
+				crc ^= get_u32(data);
+				crc = table.t[7][crc & 0xFF] ^ table.t[6][(crc >> 8) & 0xFF] ^ table.t[5][(crc >> 16) & 0xFF] ^ table.t[4][(crc >> 24) & 0xFF]
+					^ table.t[3][data[4]] ^ table.t[2][data[5]] ^ table.t[1][data[6]] ^ table.t[0][data[7]];
+				data += 8;
+				length -= 8;
+			}
+			while (length >= 4)
+			{
+				crc ^= get_u32(data);
+				crc = table.t[3][crc & 0xFF] ^ table.t[2][(crc >> 8) & 0xFF] ^ table.t[1][(crc >> 16) & 0xFF] ^ table.t[0][(crc >> 24) & 0xFF];
+				data += 4;
+				length -= 4;
+			}
+			while (length-- > 0)
+			{
+				crc = (crc >> 8) ^ table.t[0][(crc ^ *data++) & 0xFF];
+			}
+			return ~crc;
+		}
+#endif
+		// ---------- numeric formats ----------
+
+		inline bool dtype_valid(uint8_t code) { return code <= static_cast<uint8_t>(dtype::int16); }
+
+		inline uint8_t dtype_bits(dtype type)
+		{
+			switch (type)
+			{
+			case dtype::fp32:
+				return 32;
+			case dtype::fp16:
+			case dtype::bf16:
+			case dtype::int16:
+				return 16;
+			case dtype::int8:
+			case dtype::uint8:
+				return 8;
+			case dtype::int4:
+			case dtype::uint4:
+				return 4;
+			}
+			return 0;
+		}
+
+		inline bool dtype_is_float(dtype type)
+		{
+			return type == dtype::fp32 || type == dtype::fp16 || type == dtype::bf16;
+		}
+
+		// Bytes needed to store `elements` values of `type`, without alignment padding
+		inline uint64_t dtype_packed_bytes(dtype type, uint64_t elements)
+		{
+			return (static_cast<uint64_t>(dtype_bits(type)) * elements + 7) / 8;
+		}
+
+		// IEEE 754 binary16, round to nearest even
+		inline uint16_t fp16_encode(float value)
+		{
+			uint32_t bits = 0;
+			std::memcpy(&bits, &value, sizeof(float));
+			const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000);
+			const uint32_t exponent = (bits >> 23) & 0xFF;
+			const uint32_t mantissa = bits & 0x7FFFFF;
+
+			if (exponent == 0xFF)
+			{
+				return static_cast<uint16_t>(sign | 0x7C00 | (mantissa != 0 ? 0x0200 : 0)); // inf / nan
+			}
+
+			int32_t half_exponent = static_cast<int32_t>(exponent) - 127 + 15;
+			if (half_exponent >= 0x1F)
+			{
+				return static_cast<uint16_t>(sign | 0x7C00); // overflow -> inf
+			}
+
+			if (half_exponent <= 0)
+			{
+				// Subnormal range: shift the full 24-bit mantissa down into the 10-bit field
+				const int shift = 126 - static_cast<int32_t>(exponent);
+				if (shift > 24)
+				{
+					return static_cast<uint16_t>(sign); // underflow -> signed zero
+				}
+				const uint32_t full = mantissa | 0x800000;
+				uint32_t rounded = full >> shift;
+				const uint32_t rest = full & ((1u << shift) - 1);
+				const uint32_t halfway = 1u << (shift - 1);
+				if (rest > halfway || (rest == halfway && (rounded & 1)))
+				{
+					rounded++;
+				}
+				return static_cast<uint16_t>(sign | rounded);
+			}
+
+			// Normal range: round to nearest even by adding half an ulp plus the low bit of the result.
+			// A mantissa overflow carries into the exponent field on its own, and if that lands on 0x1F
+			// the result is an infinity, which is what the overflow check above would have returned.
+			const uint32_t rounded = mantissa + 0xFFFu + ((mantissa >> 13) & 1u);
+			return static_cast<uint16_t>(sign | ((static_cast<uint32_t>(half_exponent) << 10) + (rounded >> 13)));
+		}
+
+		inline float fp16_decode(uint16_t half)
+		{
+			const uint32_t sign = static_cast<uint32_t>(half & 0x8000) << 16;
+			const uint32_t exponent = (half >> 10) & 0x1F;
+			uint32_t mantissa = half & 0x3FF;
+			uint32_t bits = 0;
+
+			if (exponent == 0)
+			{
+				if (mantissa == 0)
+				{
+					bits = sign; // signed zero
+				}
+				else
+				{
+					int32_t unbiased = -14;
+					while ((mantissa & 0x400) == 0)
+					{
+						mantissa <<= 1;
+						unbiased--;
+					}
+					mantissa &= 0x3FF;
+					bits = sign | (static_cast<uint32_t>(unbiased + 127) << 23) | (mantissa << 13);
 				}
 			}
-
-			// Write new data
-			file.seekp(position, std::ios::beg);
-			if (data_size > 0)
+			else if (exponent == 0x1F)
 			{
-				file.write(data, static_cast<std::streamsize>(data_size));
-				if (!file)
-				{
-					std::cerr << "insert_bytes: write data failed\n";
-					return;
-				}
+				bits = sign | 0x7F800000u | (mantissa << 13); // inf / nan
 			}
-
-			// Write tail
-			if (tail_size > 0)
-			{
-				file.write(tail.data(), static_cast<std::streamsize>(tail_size));
-				if (!file)
-				{
-					std::cerr << "insert_bytes: write tail failed\n";
-					return;
-				}
-			}
-
-			// Resize file if new file is smaller or larger
-			size_t new_file_size = file_size - old_data_size + data_size;
-			if (new_file_size != file_size)
-			{
-				file.flush();
-				std::error_code ec;
-				std::filesystem::resize_file(location, new_file_size, ec);
-				if (ec)
-				{
-					std::cerr << "insert_bytes: resize_file failed: " << ec.message() << '\n';
-					return;
-				}
-			}
-
-			file.clear(); // Reset any flags
-			return;
-		}
-		// Reads all metadata from a requested `.neu` file and provides it in the `neuron::binary::header` struct
-		header read_metadata(char *location)
-		{
-			// Open file
-			std::fstream file(location, std::ios::in | std::ios::out | std::ios::binary);
-			if (!file.is_open())
-			{
-				std::cerr << "read_block: failed to open \"" << location << "\".\n";
-				return neutron::binary::header{};
-			}
-
-			if (!file.is_open())
-			{
-				std::cerr << "read_metadata: failed to open provided file.\n";
-				return neutron::binary::header{};
-			}
-
-			file.seekg(0, std::ios::beg);
-
-			// Version
-			uint32_t version;
-			file.read(reinterpret_cast<char *>(&version), sizeof(version));
-			if (!file)
-			{
-				std::cerr << "read_metadata: error getting version metadata.\n";
-				return neutron::binary::header{};
-			}
-
-			// Blocks
-			uint32_t blocks;
-			file.read(reinterpret_cast<char *>(&blocks), sizeof(blocks));
-			if (!file)
-			{
-				std::cerr << "read_metadata: error getting blocks metadata.\n";
-				return neutron::binary::header{};
-			}
-
-			// Block sizes
-			std::vector<uint32_t> block_sizes(blocks);
-			file.read(reinterpret_cast<char *>(block_sizes.data()), blocks * sizeof(uint32_t));
-			if (!file)
-			{
-				std::cerr << "read_metadata: error getting block sizes metadata.\n";
-				return neutron::binary::header{};
-			}
-
-			// Config size
-			uint32_t config_size;
-			file.read(reinterpret_cast<char *>(&config_size), sizeof(config_size));
-			if (!file)
-			{
-				std::cerr << "read_metadata: error getting config_size metadata.\n";
-				return neutron::binary::header{};
-			}
-
-			// Config data
-			std::vector<uint32_t> config_data(config_size);
-			file.read(reinterpret_cast<char *>(config_data.data()), config_size * sizeof(uint32_t));
-			if (!file)
-			{
-				std::cerr << "read_metadata: error getting config_data metadata.\n";
-				return neutron::binary::header{};
-			}
-
-			return neutron::binary::header{version, blocks, block_sizes, config_size, config_data};
-		}
-		// Overwrites the full config of a `.neu` file with a provided array
-		void overwrite_config(char *location, std::vector<uint32_t> config_data)
-		{
-			// Open file
-			std::fstream file(location, std::ios::in | std::ios::out | std::ios::binary);
-			if (!file.is_open())
-			{
-				std::cerr << "read_block: failed to open \"" << location << "\".\n";
-				return;
-			}
-
-			neutron::binary::header metadata = read_metadata(location);
-			size_t sum = sizeof(uint32_t) * (2 + metadata.blocks); // Size of metadata minus config_size and config_data in bytes
-
-			// Change config_size
-			uint32_t value = static_cast<uint32_t>(config_data.size());
-			file.seekg(sum);
-			file.write(reinterpret_cast<const char *>(&value), sizeof(uint32_t));
-
-			// Change config_data
-			insert_bytes(location, sum + sizeof(uint32_t), sizeof(uint32_t) * metadata.config_size, reinterpret_cast<const char *>(config_data.data()), sizeof(uint32_t) * config_data.size());
-
-			file.seekg(0, std::ios::beg);
-		}
-		// Reads the floats at a requested block from the provided `.neu` file
-		std::vector<float> read_block(char *location, uint32_t block)
-		{
-			// Open file
-			std::fstream file(location, std::ios::in | std::ios::out | std::ios::binary);
-			if (!file.is_open())
-			{
-				std::cerr << "read_block: failed to open \"" << location << "\".\n";
-				return {};
-			}
-
-			neutron::binary::header header = read_metadata(location);
-			uint32_t version = header.version;
-			uint32_t blocks = header.blocks;
-			std::vector<uint32_t> block_sizes = header.block_sizes;
-			uint32_t config_size = header.config_size;
-
-			// Find the block the user wants
-			if (block >= blocks)
-			{
-				std::cerr << "Block # requested is invalid.\n";
-				return {};
-			}
-
-			// Sum the size of all blocks before the one the user wants
-			size_t sum = sizeof(uint32_t) * (3 + blocks + config_size); // Size of metadata
-			for (size_t i = 0; i < block; i++)
-			{
-				sum += block_sizes[i];
-			}
-
-			// Read the block
-			size_t bytes = static_cast<size_t>(block_sizes[block]);
-			if (bytes % sizeof(float) != 0)
-			{
-				std::cerr << "read_block: block size not aligned with type\n";
-				return {};
-			}
-
-			std::vector<float> wanted_block(bytes / sizeof(float));
-
-			file.seekg(sum, std::ios::beg);
-			if (!file)
-			{
-				std::cerr << "read_block: seekg failed for block " << block << "\n";
-				return {};
-			}
-
-			file.read(reinterpret_cast<char *>(wanted_block.data()), bytes);
-			if (!file)
-			{
-				std::cerr << "read_block: error reading block " << block << "\n";
-				return {};
-			}
-
-			return wanted_block;
-		}
-		// Writes an array of floats at the requested block to the provided `.neu` file
-		void write_block(char *location, uint32_t block, std::vector<float> values)
-		{
-			// Open file
-			std::fstream file(location, std::ios::in | std::ios::out | std::ios::binary);
-			if (!file.is_open())
-			{
-				std::cerr << "write_block: failed to open \"" << location << "\".\n";
-				return;
-			}
-
-			neutron::binary::header header = read_metadata(location);
-			uint32_t version = header.version;
-			uint32_t blocks = header.blocks;
-			std::vector<uint32_t> block_sizes = header.block_sizes;
-			uint32_t config_size = header.config_size;
-
-			// Find the block the user wants
-			size_t sum = sizeof(uint32_t) * (4 + blocks + config_size); // Size of metadata
-			for (size_t i = 0; i < block && i < blocks; i++)
-				sum += block_sizes[i];
-
-			uint32_t size = static_cast<uint32_t>(values.size() * sizeof(float));
-
-			// Write a new block
-			if (block == blocks)
-			{
-				// Write new block at end
-				file.seekp(sum, std::ios::beg);
-				file.write(reinterpret_cast<const char *>(values.data()), size);
-
-				// Append new block sizes entry
-				insert_bytes(location, (2 + block) * sizeof(uint32_t), 0, reinterpret_cast<const char *>(&size), sizeof(uint32_t));
-
-				// Increment blocks"
-				blocks++;
-				file.seekp(4, std::ios::beg);
-				file.write(reinterpret_cast<const char *>(&blocks), sizeof(uint32_t));
-			}
-
-			// Overwrite existing block
-			else if (block < blocks)
-			{
-				insert_bytes(location, sum, block_sizes[block], reinterpret_cast<const char *>(values.data()), size);
-
-				// Overwrite "block sizes" entry
-				file.seekp(2 * sizeof(uint32_t) + block * sizeof(uint32_t), std::ios::beg);
-				file.write(reinterpret_cast<const char *>(&size), sizeof(uint32_t));
-			}
-
-			// Invalid block index
 			else
 			{
-				std::cerr << "write_block: invalid block index\n";
+				bits = sign | ((exponent - 15 + 127) << 23) | (mantissa << 13);
 			}
 
-			file.flush();
-			file.close();
+			float value = 0.0f;
+			std::memcpy(&value, &bits, sizeof(float));
+			return value;
 		}
-		// Creates an empty `.neu` header at the given location.
-		void new_bin(char *location)
+
+		// bfloat16: the top half of a float32, round to nearest even
+		inline uint16_t bf16_encode(float value)
 		{
-			std::ofstream create(location, std::ios::binary | std::ios::trunc);
-			if (!create.is_open())
+			uint32_t bits = 0;
+			std::memcpy(&bits, &value, sizeof(float));
+			if ((bits & 0x7FFFFFFF) > 0x7F800000) // nan: keep it a quiet nan
 			{
-				std::cerr << "new_bin: cannot create \"" << location << "\"\n";
+				return static_cast<uint16_t>((bits >> 16) | 0x0040);
+			}
+			const uint32_t rounding = 0x7FFF + ((bits >> 16) & 1);
+			return static_cast<uint16_t>((bits + rounding) >> 16);
+		}
+
+		inline float bf16_decode(uint16_t half)
+		{
+			const uint32_t bits = static_cast<uint32_t>(half) << 16;
+			float value = 0.0f;
+			std::memcpy(&value, &bits, sizeof(float));
+			return value;
+		}
+		namespace detail
+		{
+			// Quantises one value with the add-a-magic-number trick: 1.5 * 2^23 makes the float addition
+			// round to nearest even, which vectorises, and is valid while |t| < 2^22 (always true after
+			// the clamp). Only usable while |zero_point| keeps float's fraction, see encode_floats.
+			inline int32_t quantise_fast(float value, float inverse_scale, float zero_point, int32_t qmin, int32_t qmax)
+			{
+				const float lo = static_cast<float>(qmin);
+				const float hi = static_cast<float>(qmax);
+				float t = value * inverse_scale + zero_point;
+				t = t < lo ? lo : (t > hi ? hi : t);
+				int32_t q = static_cast<int32_t>(t + 12582912.0f) - 12582912;
+				if (q < qmin) q = qmin;
+				if (q > qmax) q = qmax;
+				return q;
+			}
+			// The same in double, for tensors whose zero point sits too far from zero for float arithmetic
+			inline int32_t quantise_exact(float value, double inverse_scale, double zero_point, int32_t qmin, int32_t qmax)
+			{
+				long q = std::lround(static_cast<double>(value) * inverse_scale + zero_point);
+				if (q < qmin) q = qmin;
+				if (q > qmax) q = qmax;
+				return static_cast<int32_t>(q);
+			}
+		}
+
+		// ---------- float <-> stored dtype ----------
+
+		// Quantises a float tensor into `type`. Integer types use an affine scale and zero point:
+		// stored = clamp(round(value / scale + zero_point)), value = scale * (stored - zero_point).
+		// Encodes into a caller provided buffer of dtype_packed_bytes(type, elements) bytes, which is
+		// written in full, so it does not need clearing first
+		inline void encode_floats(dtype type, const float *values, size_t elements, uint8_t *packed, float &scale, int32_t &zero_point)
+		{
+			scale = 1.0f;
+			zero_point = 0;
+
+			if (type == dtype::fp32)
+			{
+				for (size_t i = 0; i < elements; i++)
+				{
+					put_f32(packed + i * 4, values[i]);
+				}
+				return;
+			}
+			if (type == dtype::fp16)
+			{
+				for (size_t i = 0; i < elements; i++)
+				{
+					put_u16(packed + i * 2, fp16_encode(values[i]));
+				}
+				return;
+			}
+			if (type == dtype::bf16)
+			{
+				for (size_t i = 0; i < elements; i++)
+				{
+					put_u16(packed + i * 2, bf16_encode(values[i]));
+				}
 				return;
 			}
 
-			std::fstream file(location, std::ios::in | std::ios::out | std::ios::binary);
+			int32_t qmin = 0;
+			int32_t qmax = 0;
+			switch (type)
+			{
+			case dtype::int8: qmin = -128; qmax = 127; break;
+			case dtype::uint8: qmin = 0; qmax = 255; break;
+			case dtype::int4: qmin = -8; qmax = 7; break;
+			case dtype::uint4: qmin = 0; qmax = 15; break;
+			case dtype::int16: qmin = -32768; qmax = 32767; break;
+			default: qmin = 0; qmax = 0; break;
+			}
+			if (qmin == qmax || elements == 0)
+			{
+				return;
+			}
 
+			float minimum = values[0];
+			float maximum = values[0];
+			for (size_t i = 1; i < elements; i++)
+			{
+				const float value = values[i];
+				if (value < minimum) minimum = value;
+				if (value > maximum) maximum = value;
+			}
+
+			if (maximum == minimum)
+			{
+				// A constant tensor: put the value on an extreme code so it survives exactly. Falling
+				// back to a scale of 1 here would round a constant like 0.71 to 1.0.
+				if (minimum > 0.0f)
+				{
+					scale = minimum / static_cast<float>(qmax);
+				}
+				else if (minimum < 0.0f && qmin < 0)
+				{
+					scale = minimum / static_cast<float>(qmin);
+				}
+				else
+				{
+					scale = 1.0f; // zero, or a negative constant that an unsigned format cannot hold
+				}
+				zero_point = 0;
+			}
+			else
+			{
+				scale = (maximum - minimum) / static_cast<float>(qmax - qmin);
+				// The zero point is an int32 and does not have to land inside the code range: a tensor whose
+				// values all sit away from zero keeps the full range of codes.
+				double zp = static_cast<double>(qmin) - static_cast<double>(minimum) / static_cast<double>(scale);
+				if (zp > 2147483647.0)
+				{
+					zp = 2147483647.0;
+				}
+				if (zp < -2147483648.0)
+				{
+					zp = -2147483648.0;
+				}
+				zero_point = static_cast<int32_t>(std::lround(zp));
+			}
+
+			// The type switch is outside the loop so each format gets one plain loop, and the divide by
+			// the scale becomes a multiply by its reciprocal. The loop bodies are written once and
+			// handed whichever quantiser fits the zero point.
+			const double inverse_scale = 1.0 / static_cast<double>(scale);
+			const double zp = static_cast<double>(zero_point);
+			const bool fast_range = zero_point >= -(1 << 16) && zero_point <= (1 << 16);
+
+			auto encode_codes = [&](auto &&quantise)
+			{
+				switch (type)
+				{
+				case dtype::int8:
+					for (size_t i = 0; i < elements; i++)
+					{
+						packed[i] = static_cast<uint8_t>(static_cast<int8_t>(quantise(values[i])));
+					}
+					break;
+				case dtype::uint8:
+					for (size_t i = 0; i < elements; i++)
+					{
+						packed[i] = static_cast<uint8_t>(quantise(values[i]));
+					}
+					break;
+				case dtype::int16:
+					for (size_t i = 0; i < elements; i++)
+					{
+						put_u16(packed + i * 2, static_cast<uint16_t>(static_cast<int16_t>(quantise(values[i]))));
+					}
+					break;
+				case dtype::int4:
+				case dtype::uint4:
+					// Two codes per byte: the even element goes in the low nibble
+					for (size_t i = 0; i < elements; i += 2)
+					{
+						uint8_t byte = static_cast<uint8_t>(quantise(values[i]) & 0x0F);
+						if (i + 1 < elements)
+						{
+							byte |= static_cast<uint8_t>((quantise(values[i + 1]) & 0x0F) << 4);
+						}
+						packed[i / 2] = byte;
+					}
+					break;
+				default:
+					break;
+				}
+			};
+
+			if (fast_range)
+			{
+				const float inverse_float = static_cast<float>(inverse_scale);
+				const float zp_float = static_cast<float>(zero_point);
+				encode_codes([&](float value) { return detail::quantise_fast(value, inverse_float, zp_float, qmin, qmax); });
+			}
+			else
+			{
+				encode_codes([&](float value) { return detail::quantise_exact(value, inverse_scale, zp, qmin, qmax); });
+			}
+		}
+
+		// The same, reading the values from a vector and writing into a buffer the caller provides
+		inline void encode_floats(dtype type, const std::vector<float> &values, uint8_t *packed, float &scale, int32_t &zero_point)
+		{
+			encode_floats(type, values.data(), values.size(), packed, scale, zero_point);
+		}
+		// The same, into a vector that is sized and cleared for the caller
+		inline void encode_floats(dtype type, const std::vector<float> &values, std::vector<uint8_t> &packed, float &scale, int32_t &zero_point)
+		{
+			packed.assign(static_cast<size_t>(dtype_packed_bytes(type, values.size())), 0);
+			encode_floats(type, values.data(), values.size(), packed.data(), scale, zero_point);
+		}
+		// Turns a stored tensor back into floats, undoing the quantisation of encode_floats
+		inline void decode_floats(dtype type, const uint8_t *packed, uint64_t elements, float scale, int32_t zero_point, std::vector<float> &out)
+		{
+			out.resize(static_cast<size_t>(elements));
+			const float s = scale == 0.0f ? 1.0f : scale;
+			const float zp = static_cast<float>(zero_point);
+
+			// The type switch is outside the loop so each format gets one plain loop
+			switch (type)
+			{
+			case dtype::fp32:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = get_f32(packed + i * 4);
+				}
+				break;
+			case dtype::fp16:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = fp16_decode(get_u16(packed + i * 2));
+				}
+				break;
+			case dtype::bf16:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = bf16_decode(get_u16(packed + i * 2));
+				}
+				break;
+			case dtype::int8:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = s * (static_cast<float>(static_cast<int8_t>(packed[i])) - zp);
+				}
+				break;
+			case dtype::uint8:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = s * (static_cast<float>(packed[i]) - zp);
+				}
+				break;
+			case dtype::int16:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = s * (static_cast<float>(static_cast<int16_t>(get_u16(packed + i * 2))) - zp);
+				}
+				break;
+			case dtype::int4:
+				// Two codes per byte: the even element is the low nibble, both are sign extended
+				for (size_t i = 0; i + 1 < out.size(); i += 2)
+				{
+					const uint8_t byte = packed[i / 2];
+					const int32_t low = static_cast<int8_t>(byte << 4) >> 4;
+					const int32_t high = static_cast<int8_t>(byte) >> 4;
+					out[i] = s * (static_cast<float>(low) - zp);
+					out[i + 1] = s * (static_cast<float>(high) - zp);
+				}
+				if ((out.size() & 1) != 0)
+				{
+					const size_t last = out.size() - 1;
+					const int32_t low = static_cast<int8_t>(packed[last / 2] << 4) >> 4;
+					out[last] = s * (static_cast<float>(low) - zp);
+				}
+				break;
+			case dtype::uint4:
+				for (size_t i = 0; i + 1 < out.size(); i += 2)
+				{
+					const uint8_t byte = packed[i / 2];
+					out[i] = s * (static_cast<float>(byte & 0x0F) - zp);
+					out[i + 1] = s * (static_cast<float>(byte >> 4) - zp);
+				}
+				if ((out.size() & 1) != 0)
+				{
+					const size_t last = out.size() - 1;
+					out[last] = s * (static_cast<float>(packed[last / 2] & 0x0F) - zp);
+				}
+				break;
+			default:
+				for (size_t i = 0; i < out.size(); i++)
+				{
+					out[i] = 0.0f;
+				}
+				break;
+			}
+		}
+		// ---------- header ----------
+
+		// CRC-32 of a header, with the header_crc32 field itself treated as zero
+		inline uint32_t header_checksum(const uint8_t *bytes, size_t header_size)
+		{
+			static const uint8_t zeros[4] = {0, 0, 0, 0};
+			uint32_t crc = crc32(bytes, 52);
+			crc = crc32(zeros, 4, crc);
+			if (header_size > 56)
+			{
+				crc = crc32(bytes + 56, header_size - 56, crc);
+			}
+			return crc;
+		}
+
+		constexpr uint16_t flag_little_endian = 1;
+		constexpr uint8_t checksum_none = 0;
+		constexpr uint8_t checksum_crc32 = 1;
+		constexpr uint8_t ecc_none = 0;
+		constexpr uint8_t ecc_reed_solomon = 1;
+
+		struct header
+		{
+			uint32_t version = format_version; // fixed point, 300 = v3.00
+			uint16_t header_size = header_bytes;
+			uint16_t flags = flag_little_endian;
+			uint8_t checksum_algo = checksum_crc32;
+			uint8_t ecc_scheme = ecc_none;
+			uint8_t ecc_strength = 0; // parity bytes per codeword, 0 when no ecc
+			uint8_t reserved = 0;
+			uint64_t file_size = 0;
+			uint64_t map_offset = 0;
+			uint32_t map_count = 0;
+			uint32_t map_crc32 = 0; // crc of the map and the metadata that follows it
+			uint64_t meta_offset = 0;
+			uint32_t meta_size = 0;
+			uint32_t header_crc32 = 0;
+			uint64_t ecc_offset = 0; // start of the parity section, 0 when no ecc
+
+			void serialize(uint8_t *out) const
+			{
+				put_u32(out + 0, format_magic);
+				put_u32(out + 4, version);
+				put_u16(out + 8, header_size);
+				put_u16(out + 10, flags);
+				out[12] = checksum_algo;
+				out[13] = ecc_scheme;
+				out[14] = ecc_strength;
+				out[15] = reserved;
+				put_u64(out + 16, file_size);
+				put_u64(out + 24, map_offset);
+				put_u32(out + 32, map_count);
+				put_u32(out + 36, map_crc32);
+				put_u64(out + 40, meta_offset);
+				put_u32(out + 48, meta_size);
+				put_u32(out + 52, header_crc32);
+				put_u64(out + 56, ecc_offset);
+			}
+
+			// Parses and structurally validates a header from the start of a file of `size` bytes
+			bool parse(const uint8_t *bytes, size_t size)
+			{
+				if (size < header_bytes || get_u32(bytes) != format_magic)
+				{
+					return false;
+				}
+
+				version = get_u32(bytes + 4);
+				if (version / 100 != 3)
+				{
+					return false;
+				}
+				header_size = get_u16(bytes + 8);
+				if (header_size < header_bytes || header_size > size)
+				{
+					return false;
+				}
+				flags = get_u16(bytes + 10);
+				if (flags != flag_little_endian)
+				{
+					return false;
+				}
+				checksum_algo = bytes[12];
+				if (checksum_algo > checksum_crc32)
+				{
+					return false;
+				}
+				ecc_scheme = bytes[13];
+				if (ecc_scheme > ecc_reed_solomon)
+				{
+					return false;
+				}
+				ecc_strength = bytes[14];
+				reserved = bytes[15];
+				if (reserved != 0)
+				{
+					return false;
+				}
+				file_size = get_u64(bytes + 16);
+				if (file_size != size)
+				{
+					return false;
+				}
+				map_offset = get_u64(bytes + 24);
+				map_count = get_u32(bytes + 32);
+				map_crc32 = get_u32(bytes + 36);
+				meta_offset = get_u64(bytes + 40);
+				meta_size = get_u32(bytes + 48);
+				header_crc32 = get_u32(bytes + 52);
+				ecc_offset = get_u64(bytes + 56);
+
+				if (checksum_algo == checksum_crc32 && header_checksum(bytes, header_size) != header_crc32)
+				{
+					return false;
+				}
+
+				// The map and the metadata must sit inside the file, back to back
+				if (map_offset < header_size || map_offset > file_size)
+				{
+					return false;
+				}
+				const uint64_t map_bytes = static_cast<uint64_t>(map_count) * tensor_entry_bytes;
+				if (map_bytes > file_size - map_offset)
+				{
+					return false;
+				}
+				const uint64_t map_end = map_offset + map_bytes;
+				if (meta_size > 0)
+				{
+					if (meta_offset != map_end || static_cast<uint64_t>(meta_size) > file_size - meta_offset)
+					{
+						return false;
+					}
+				}
+				else if (meta_offset != 0)
+				{
+					return false;
+				}
+				const uint64_t directory_end = meta_size > 0 ? meta_offset + meta_size : map_end;
+
+				if (ecc_scheme == ecc_reed_solomon)
+				{
+					// Reed-Solomon: even parity between 2 and 254, codewords of 255 bytes
+					if (ecc_strength < 2 || ecc_strength > 254 || (ecc_strength & 1) != 0)
+					{
+						return false;
+					}
+					if (ecc_offset < directory_end || ecc_offset > file_size)
+					{
+						return false;
+					}
+					const uint64_t k = 255 - ecc_strength;
+					const uint64_t codewords = (ecc_offset + k - 1) / k;
+					if (codewords * ecc_strength != file_size - ecc_offset)
+					{
+						return false;
+					}
+				}
+				else if (ecc_strength != 0 || ecc_offset != 0)
+				{
+					return false;
+				}
+
+				return true;
+			}
+		};
+
+		// ---------- tensor map entry ----------
+
+		struct tensor_entry
+		{
+			uint16_t layer = 0;
+			uint8_t role = 0;
+			uint8_t type = 0; // dtype
+			uint64_t elements = 0;
+			uint64_t offset = 0;
+			uint64_t size = 0; // stored bytes including alignment padding
+			uint32_t crc32 = 0;
+			float scale = 1.0f;
+			int32_t zero_point = 0;
+			uint32_t quant_group = 0; // 0 = one scale for the whole tensor
+			uint32_t reserved = 0;
+
+			void serialize(uint8_t *out) const
+			{
+				put_u16(out + 0, layer);
+				out[2] = role;
+				out[3] = type;
+				put_u64(out + 4, elements);
+				put_u64(out + 12, offset);
+				put_u64(out + 20, size);
+				put_u32(out + 28, crc32);
+				put_f32(out + 32, scale);
+				put_u32(out + 36, static_cast<uint32_t>(zero_point));
+				put_u32(out + 40, quant_group);
+				put_u32(out + 44, reserved);
+			}
+
+			bool parse(const uint8_t *in)
+			{
+				layer = get_u16(in + 0);
+				role = in[2];
+				type = in[3];
+				elements = get_u64(in + 4);
+				offset = get_u64(in + 12);
+				size = get_u64(in + 20);
+				crc32 = get_u32(in + 28);
+				scale = get_f32(in + 32);
+				zero_point = static_cast<int32_t>(get_u32(in + 36));
+				quant_group = get_u32(in + 40);
+				reserved = get_u32(in + 44);
+				return reserved == 0 && quant_group == 0 && dtype_valid(type) && role <= static_cast<uint8_t>(role::biases);
+			}
+		};
+		// ---------- metadata records ----------
+		// tag u16, flags u16 (must be 0), length u32, then the payload padded to 4 bytes
+
+		constexpr uint16_t tag_input_size = 1;  // u32
+		constexpr uint16_t tag_layer_table = 2; // u32 count, then per layer: u32 input, u32 output, u32 activation
+		constexpr uint16_t tag_name = 3;        // utf-8 text
+		constexpr uint16_t tag_description = 4; // utf-8 text
+		constexpr uint16_t tag_license = 5;     // utf-8 text
+		constexpr uint16_t tag_producer = 6;    // utf-8 text
+		constexpr uint16_t tag_created = 7;     // u64 unix seconds
+		constexpr uint16_t tag_training = 8;    // u32 seed, u32 epochs, f32 learning rate, f32 final loss, u32 samples
+
+		struct metadata_record
+		{
+			uint16_t tag = 0;
+			const uint8_t *payload = nullptr;
+			uint32_t length = 0;
+		};
+
+		inline void metadata_add(std::vector<uint8_t> &out, uint16_t tag, const void *payload, uint32_t length)
+		{
+			const size_t start = out.size();
+			const size_t padded = (static_cast<size_t>(length) + 3) & ~static_cast<size_t>(3);
+			out.resize(start + 8 + padded, 0);
+			put_u16(out.data() + start, tag);
+			put_u16(out.data() + start + 2, 0);
+			put_u32(out.data() + start + 4, length);
+			if (length > 0)
+			{
+				std::memcpy(out.data() + start + 8, payload, length);
+			}
+		}
+
+		inline void metadata_add_string(std::vector<uint8_t> &out, uint16_t tag, const std::string &text)
+		{
+			metadata_add(out, tag, text.data(), static_cast<uint32_t>(text.size()));
+		}
+
+		inline bool metadata_parse(const uint8_t *meta, size_t size, std::vector<metadata_record> &out)
+		{
+			out.clear();
+			size_t offset = 0;
+
+			while (offset < size)
+			{
+				if (size - offset < 8)
+				{
+					return false;
+				}
+				const uint16_t tag = get_u16(meta + offset);
+				const uint16_t flags = get_u16(meta + offset + 2);
+				const uint32_t length = get_u32(meta + offset + 4);
+				if (flags != 0)
+				{
+					return false;
+				}
+				const size_t padded = (static_cast<size_t>(length) + 3) & ~static_cast<size_t>(3);
+				if (padded > size - offset - 8)
+				{
+					return false;
+				}
+				for (const metadata_record &existing : out)
+				{
+					if (existing.tag == tag)
+					{
+						return false; // the same tag twice is invalid
+					}
+				}
+				out.push_back({tag, meta + offset + 8, length});
+				offset += 8 + padded;
+			}
+
+			return true;
+		}
+
+		inline bool metadata_find(const std::vector<metadata_record> &records, uint16_t tag, metadata_record &out)
+		{
+			for (const metadata_record &record : records)
+			{
+				if (record.tag == tag)
+				{
+					out = record;
+					return true;
+				}
+			}
+			return false;
+		}
+		// ---------- Reed-Solomon over GF(256) ----------
+		// Field built from x^8 + x^4 + x^3 + x^2 + 1 (0x11D) with generator 2.
+
+		namespace gf256
+		{
+			inline const uint8_t *exp_table()
+			{
+				static const uint8_t *table = []()
+				{
+					static uint8_t values[512];
+					uint32_t value = 1;
+					for (int i = 0; i < 255; i++)
+					{
+						values[i] = static_cast<uint8_t>(value);
+						value <<= 1;
+						if (value & 0x100)
+						{
+							value ^= 0x11D;
+						}
+					}
+					for (int i = 255; i < 512; i++)
+					{
+						values[i] = values[i - 255];
+					}
+					return values;
+				}();
+				return table;
+			}
+
+			inline const uint8_t *log_table()
+			{
+				static const uint8_t *table = []()
+				{
+					static uint8_t values[256];
+					const uint8_t *exponents = exp_table();
+					for (int i = 0; i < 255; i++)
+					{
+						values[exponents[i]] = static_cast<uint8_t>(i);
+					}
+					return values;
+				}();
+				return table;
+			}
+
+			inline uint8_t multiply(uint8_t a, uint8_t b)
+			{
+				if (a == 0 || b == 0)
+				{
+					return 0;
+				}
+				return exp_table()[static_cast<int>(log_table()[a]) + static_cast<int>(log_table()[b])];
+			}
+
+			inline uint8_t divide(uint8_t a, uint8_t b)
+			{
+				if (a == 0)
+				{
+					return 0;
+				}
+				return exp_table()[static_cast<int>(log_table()[a]) + 255 - static_cast<int>(log_table()[b])];
+			}
+
+			// 2 raised to `exponent`, which may be negative
+			inline uint8_t power(int exponent)
+			{
+				int reduced = exponent % 255;
+				if (reduced < 0)
+				{
+					reduced += 255;
+				}
+				return exp_table()[reduced];
+			}
+		}
+
+		// Generator polynomial of degree p with roots 2^0 .. 2^(p-1), highest coefficient first
+		inline void rs_generator(uint8_t p, uint8_t *gen)
+		{
+			for (uint8_t i = 0; i <= p; i++)
+			{
+				gen[i] = 0;
+			}
+			gen[0] = 1;
+
+			for (uint8_t root = 0; root < p; root++)
+			{
+				const uint8_t alpha = gf256::power(root);
+				// multiply by (x + alpha), working from the constant term upwards so nothing is overwritten too early
+				gen[root + 1] = gf256::multiply(gen[root], alpha);
+				for (uint8_t j = root; j >= 1; j--)
+				{
+					gen[j] = gen[j] ^ gf256::multiply(gen[j - 1], alpha);
+				}
+			}
+		}
+
+		// A 256-entry row of multiply(x, coefficient), so one byte-wise field multiply is one load
+		struct rs_mul_table
+		{
+			uint8_t row[256];
+		};
+
+		inline void rs_fill_mul_table(rs_mul_table &table, uint8_t coefficient)
+		{
+			for (int x = 0; x < 256; x++)
+			{
+				table.row[x] = gf256::multiply(static_cast<uint8_t>(x), coefficient);
+			}
+		}
+
+		// Parity bytes of one codeword: p parity bytes for k data bytes, parity first in parity[0].
+		// `tables[m]` multiplies by the generator's coefficient gen[m + 1].
+		inline void rs_parity(const rs_mul_table *tables, const uint8_t *data, size_t k, uint8_t p, uint8_t *parity)
+		{
+			// remainder[0] is the highest degree coefficient
+			uint8_t remainder[255];
+			for (uint8_t i = 0; i < p; i++)
+			{
+				remainder[i] = 0;
+			}
+
+			for (size_t n = 0; n < k + p; n++)
+			{
+				// The p zeros after the data are what shift the message up by x^p
+				const uint8_t coefficient = n < k ? data[n] : 0;
+				const uint8_t factor = remainder[0];
+				for (uint8_t j = 0; static_cast<uint8_t>(j + 1) < p; j++)
+				{
+					remainder[j] = remainder[j + 1] ^ tables[j].row[factor];
+				}
+				remainder[p - 1] = coefficient ^ tables[p - 1].row[factor];
+			}
+
+			for (uint8_t j = 0; j < p; j++)
+			{
+				parity[j] = remainder[j];
+			}
+		}
+
+		// Parity of two codewords at once: the two byte-wide lookup chains are independent, so running
+		// them side by side hides the latency of the table loads
+		inline void rs_parity_pair(const rs_mul_table *tables, const uint8_t *data0, const uint8_t *data1, size_t k, uint8_t p, uint8_t *parity0, uint8_t *parity1)
+		{
+			uint8_t remainder0[255];
+			uint8_t remainder1[255];
+			for (uint8_t i = 0; i < p; i++)
+			{
+				remainder0[i] = 0;
+				remainder1[i] = 0;
+			}
+
+			for (size_t n = 0; n < k + p; n++)
+			{
+				const uint8_t coefficient0 = n < k ? data0[n] : 0;
+				const uint8_t coefficient1 = n < k ? data1[n] : 0;
+				const uint8_t factor0 = remainder0[0];
+				const uint8_t factor1 = remainder1[0];
+				for (uint8_t j = 0; static_cast<uint8_t>(j + 1) < p; j++)
+				{
+					remainder0[j] = remainder0[j + 1] ^ tables[j].row[factor0];
+					remainder1[j] = remainder1[j + 1] ^ tables[j].row[factor1];
+				}
+				remainder0[p - 1] = coefficient0 ^ tables[p - 1].row[factor0];
+				remainder1[p - 1] = coefficient1 ^ tables[p - 1].row[factor1];
+			}
+
+			for (uint8_t j = 0; j < p; j++)
+			{
+				parity0[j] = remainder0[j];
+				parity1[j] = remainder1[j];
+			}
+		}
+
+		// The generator's multiplication tables for one strength, so many codewords can share them
+		inline void rs_parity_tables(uint8_t p, std::vector<rs_mul_table> &tables)
+		{
+			uint8_t gen[256];
+			rs_generator(p, gen);
+			tables.resize(p);
+			for (uint8_t m = 0; m < p; m++)
+			{
+				rs_fill_mul_table(tables[m], gen[m + 1]);
+			}
+		}
+
+		// Parity of a single codeword, building the tables itself
+		inline void rs_parity(const uint8_t *data, size_t k, uint8_t p, uint8_t *parity)
+		{
+			std::vector<rs_mul_table> tables;
+			rs_parity_tables(p, tables);
+			rs_parity(tables.data(), data, k, p, parity);
+		}
+		// The syndrome multiplication tables for one strength: `tables[j]` multiplies by 2^j
+		inline void rs_syndrome_tables(uint8_t p, std::vector<rs_mul_table> &tables)
+		{
+			tables.resize(p);
+			for (uint8_t j = 0; j < p; j++)
+			{
+				rs_fill_mul_table(tables[j], gf256::power(j));
+			}
+		}
+
+		// Corrects up to p/2 byte errors in one 255 byte codeword (k data + p parity) in place.
+		// `syndrome_tables` come from rs_syndrome_tables. Returns the amount of corrected bytes, or -1
+		// when the errors cannot be corrected.
+		inline int rs_correct(uint8_t *codeword, const rs_mul_table *syndrome_tables, uint8_t p)
+		{
+			const size_t n = 255;
+
+			// Syndromes S_j = codeword(2^j), j = 0 .. p-1
+			uint8_t syndrome[255];
+			bool clean = true;
+			// Two syndromes are computed together so their lookup chains overlap
+			uint8_t j = 0;
+			for (; static_cast<uint8_t>(j + 1) < p; j += 2)
+			{
+				uint8_t value0 = 0;
+				uint8_t value1 = 0;
+				const rs_mul_table &table0 = syndrome_tables[j];
+				const rs_mul_table &table1 = syndrome_tables[j + 1];
+				for (size_t i = 0; i < n; i++)
+				{
+					const uint8_t byte = codeword[i];
+					value0 = table0.row[value0] ^ byte;
+					value1 = table1.row[value1] ^ byte;
+				}
+				syndrome[j] = value0;
+				syndrome[j + 1] = value1;
+				if (value0 != 0 || value1 != 0)
+				{
+					clean = false;
+				}
+			}
+			if (j < p)
+			{
+				uint8_t value = 0;
+				const rs_mul_table &table = syndrome_tables[j];
+				for (size_t i = 0; i < n; i++)
+				{
+					value = table.row[value] ^ codeword[i];
+				}
+				syndrome[j] = value;
+				if (value != 0)
+				{
+					clean = false;
+				}
+			}
+			if (clean)
+			{
+				return 0;
+			}
+
+			// Berlekamp-Massey for the error locator C(x) = 1 + C_1 x + ... + C_L x^L
+			uint8_t C[256];
+			uint8_t B[256];
+			uint8_t T[256];
+			for (int i = 0; i < 256; i++)
+			{
+				C[i] = 0;
+				B[i] = 0;
+			}
+			C[0] = 1;
+			B[0] = 1;
+
+			int L = 0;
+			int m = 1;
+			uint8_t b = 1;
+
+			for (int step = 0; step < p; step++)
+			{
+				uint8_t discrepancy = syndrome[step];
+				for (int i = 1; i <= L; i++)
+				{
+					discrepancy ^= gf256::multiply(C[i], syndrome[step - i]);
+				}
+
+				if (discrepancy == 0)
+				{
+					m++;
+					continue;
+				}
+
+				std::memcpy(T, C, sizeof(T));
+				const uint8_t factor = gf256::divide(discrepancy, b);
+				for (int i = 0; i + m < 256; i++)
+				{
+					C[i + m] ^= gf256::multiply(factor, B[i]);
+				}
+
+				if (2 * L <= step)
+				{
+					L = step + 1 - L;
+					std::memcpy(B, T, sizeof(B));
+					b = discrepancy;
+					m = 1;
+				}
+				else
+				{
+					m++;
+				}
+			}
+
+			if (L == 0 || L > static_cast<int>(p) / 2)
+			{
+				return -1; // too many errors for the parity available
+			}
+
+			// Chien search: the roots of C(x) are the inverses of the error locators
+			int positions[256];
+			int count = 0;
+			for (int i = 0; i < static_cast<int>(n); i++)
+			{
+				const uint8_t xinv = gf256::power(-(static_cast<int>(n) - 1 - i));
+				uint8_t value = 0;
+				for (int k = L; k >= 0; k--)
+				{
+					value = gf256::multiply(value, xinv) ^ C[k];
+				}
+				if (value == 0)
+				{
+					positions[count] = i;
+					count++;
+				}
+			}
+			if (count != L)
+			{
+				return -1;
+			}
+
+			// Forney: e = X * omega(X^-1) / C'(X^-1), with omega(x) = S(x) C(x) mod x^p
+			uint8_t omega[256];
+			for (int i = 0; i < p; i++)
+			{
+				uint8_t sum = 0;
+				for (int k = 0; k <= i; k++)
+				{
+					sum ^= gf256::multiply(syndrome[i - k], C[k]);
+				}
+				omega[i] = sum;
+			}
+
+			for (int t = 0; t < count; t++)
+			{
+				const int i = positions[t];
+				const int exponent = static_cast<int>(n) - 1 - i;
+				const uint8_t x = gf256::power(exponent);
+				const uint8_t xinv = gf256::power(-exponent);
+
+				uint8_t value = 0;
+				for (int k = static_cast<int>(p) - 1; k >= 0; k--)
+				{
+					value = gf256::multiply(value, xinv) ^ omega[k];
+				}
+
+				// derivative of C(x): only odd powers survive in GF(2^m)
+				uint8_t derivative = 0;
+				for (int degree = L - 1; degree >= 0; degree--)
+				{
+					const uint8_t coefficient = ((degree + 1) % 2 == 1) ? C[degree + 1] : 0;
+					derivative = gf256::multiply(derivative, xinv) ^ coefficient;
+				}
+				if (derivative == 0)
+				{
+					return -1;
+				}
+
+				codeword[i] ^= gf256::multiply(x, gf256::divide(value, derivative));
+			}
+
+			// The corrected codeword must now have no syndromes
+			for (uint8_t j = 0; j < p; j++)
+			{
+				const uint8_t x = gf256::power(j);
+				uint8_t value = 0;
+				for (size_t i = 0; i < n; i++)
+				{
+					value = gf256::multiply(value, x) ^ codeword[i];
+				}
+				if (value != 0)
+				{
+					return -1;
+				}
+			}
+
+			return count;
+		}
+		// Correction of a single codeword, building the syndrome tables itself
+		inline int rs_correct(uint8_t *codeword, uint8_t p)
+		{
+			std::vector<rs_mul_table> tables;
+			rs_syndrome_tables(p, tables);
+			return rs_correct(codeword, tables.data(), p);
+		}
+		// Parity for a protected region of `data_size` bytes: `strength` parity bytes per 255 byte
+		// codeword. Data byte i belongs to codeword (i % codewords), so a contiguous burst of up to
+		// `codewords` bytes touches every codeword at most once.
+		inline bool ecc_parity(const uint8_t *data, uint64_t data_size, uint8_t strength, std::vector<uint8_t> &parity)
+		{
+			parity.clear();
+			if (strength == 0)
+			{
+				return true;
+			}
+			if (strength < 2 || strength > 254 || (strength & 1) != 0)
+			{
+				return false;
+			}
+
+			const uint64_t k = 255 - strength;
+			const uint64_t codewords = (data_size + k - 1) / k;
+			parity.assign(static_cast<size_t>(codewords * strength), 0);
+
+			// The parity tables only depend on the strength, so every codeword shares them
+			std::vector<rs_mul_table> parity_tables;
+			rs_parity_tables(strength, parity_tables);
+
+			// Two codewords at a time, so the two remainder loops overlap
+			std::vector<uint8_t> codeword0(255, 0);
+			std::vector<uint8_t> codeword1(255, 0);
+			uint64_t c = 0;
+			for (; c + 1 < codewords; c += 2)
+			{
+				std::fill(codeword0.begin(), codeword0.end(), 0);
+				std::fill(codeword1.begin(), codeword1.end(), 0);
+				for (uint64_t j = 0; j < k; j++)
+				{
+					const uint64_t index0 = c + j * codewords;
+					const uint64_t index1 = c + 1 + j * codewords;
+					codeword0[j] = index0 < data_size ? data[index0] : 0;
+					codeword1[j] = index1 < data_size ? data[index1] : 0;
+				}
+
+				rs_parity_pair(parity_tables.data(), codeword0.data(), codeword1.data(), static_cast<size_t>(k), strength, codeword0.data() + k, codeword1.data() + k);
+
+				for (uint64_t p = 0; p < strength; p++)
+				{
+					parity[static_cast<size_t>(c * strength + p)] = codeword0[k + p];
+					parity[static_cast<size_t>((c + 1) * strength + p)] = codeword1[k + p];
+				}
+			}
+			for (; c < codewords; c++)
+			{
+				std::fill(codeword0.begin(), codeword0.end(), 0);
+				for (uint64_t j = 0; j < k; j++)
+				{
+					const uint64_t index = c + j * codewords;
+					codeword0[j] = index < data_size ? data[index] : 0;
+				}
+
+				rs_parity(parity_tables.data(), codeword0.data(), static_cast<size_t>(k), strength, codeword0.data() + k);
+
+				for (uint64_t p = 0; p < strength; p++)
+				{
+					parity[static_cast<size_t>(c * strength + p)] = codeword0[k + p];
+				}
+			}
+
+			return true;
+		}
+
+		// Corrects a protected region in place against its parity section.
+		// Returns the amount of corrected bytes, or -1 when the region cannot be corrected.
+		inline int ecc_correct(uint8_t *data, uint64_t data_size, const uint8_t *parity, uint8_t strength)
+		{
+			if (strength == 0)
+			{
+				return 0;
+			}
+			if (strength < 2 || strength > 254 || (strength & 1) != 0)
+			{
+				return -1;
+			}
+
+			const uint64_t k = 255 - strength;
+			const uint64_t codewords = (data_size + k - 1) / k;
+			int corrected = 0;
+
+			// The syndrome tables only depend on the strength, so every codeword shares them
+			std::vector<rs_mul_table> syndrome_tables;
+			rs_syndrome_tables(strength, syndrome_tables);
+
+			std::vector<uint8_t> codeword(255, 0);
+			for (uint64_t c = 0; c < codewords; c++)
+			{
+				std::fill(codeword.begin(), codeword.end(), 0);
+				for (uint64_t j = 0; j < k; j++)
+				{
+					const uint64_t index = c + j * codewords;
+					if (index < data_size)
+					{
+						codeword[j] = data[index];
+					}
+				}
+				for (uint64_t p = 0; p < strength; p++)
+				{
+					codeword[k + p] = parity[c * strength + p];
+				}
+
+				const int result = rs_correct(codeword.data(), syndrome_tables.data(), strength);
+				if (result < 0)
+				{
+					return -1;
+				}
+				corrected += result;
+
+				for (uint64_t j = 0; j < k; j++)
+				{
+					const uint64_t index = c + j * codewords;
+					if (index < data_size)
+					{
+						data[index] = codeword[j];
+					}
+				}
+			}
+
+			return corrected;
+		}
+		// ---------- describing a model (tier one metadata) ----------
+
+		struct training_info
+		{
+			uint32_t seed = 0;
+			uint32_t epochs = 0;
+			float learning_rate = 0.0f;
+			float final_loss = 0.0f;
+			uint32_t samples = 0;
+		};
+
+		struct model_info
+		{
+			std::string name;
+			std::string description;
+			std::string license;
+			std::string producer;
+			uint64_t created = 0; // unix seconds, 0 = not written
+			bool has_training = false;
+			training_info training;
+		};
+
+		// One layer as stored in the metadata's layer table
+		struct layer_info
+		{
+			uint32_t input_size = 0;
+			uint32_t output_size = 0;
+			uint32_t activation = 0;
+		};
+
+		struct save_options
+		{
+			dtype weights_dtype = dtype::fp32;
+			dtype biases_dtype = dtype::fp32;
+			uint16_t alignment = 4; // power of two, each block is padded to it
+			bool checksums = true;
+			uint8_t ecc_strength = 0; // parity bytes per codeword, 0 = no error correction
+			model_info info;
+		};
+
+		struct tensor_data
+		{
+			uint16_t layer = 0;
+			uint8_t role = 0; // role::weights or role::biases
+			dtype type = dtype::fp32;
+			std::vector<float> values;
+		};
+
+		// A tensor on its way into a file: the same fields as tensor_data, but by reference so the
+		// weights are not copied on the way out
+		struct tensor_view
+		{
+			uint16_t layer = 0;
+			uint8_t role = 0; // role::weights or role::biases
+			dtype type = dtype::fp32;
+			const float *values = nullptr;
+			size_t elements = 0;
+		};
+
+		inline uint64_t align_up(uint64_t value, uint64_t alignment)
+		{
+			return (value + alignment - 1) / alignment * alignment;
+		}
+		// ---------- writing ----------
+
+		// Writes a complete v3 image. Two passes: sizes are worked out first, then the bytes are laid down.
+		inline bool write_image(const char *location, const std::vector<tensor_view> &tensors, const std::vector<uint8_t> &metadata, const save_options &options)
+		{
+			const uint64_t alignment = options.alignment == 0 ? 1 : options.alignment;
+			if ((alignment & (alignment - 1)) != 0)
+			{
+				std::cerr << "write_image: alignment must be a power of two\n";
+				return false;
+			}
+			if (options.ecc_strength != 0 && (options.ecc_strength < 2 || options.ecc_strength > 254 || (options.ecc_strength & 1) != 0))
+			{
+				std::cerr << "write_image: ecc strength must be an even number between 2 and 254\n";
+				return false;
+			}
+
+			// The entry sizes only depend on the dtype and element count, so the layout can be settled
+			// before the payloads are encoded
+			std::vector<tensor_entry> entries(tensors.size());
+			for (size_t i = 0; i < tensors.size(); i++)
+			{
+				entries[i].layer = tensors[i].layer;
+				entries[i].role = tensors[i].role;
+				entries[i].type = static_cast<uint8_t>(tensors[i].type);
+				entries[i].elements = tensors[i].elements;
+				entries[i].size = align_up(dtype_packed_bytes(tensors[i].type, tensors[i].elements), alignment);
+			}
+
+			const uint64_t map_offset = header_bytes;
+			const uint64_t map_size = static_cast<uint64_t>(tensor_entry_bytes) * entries.size();
+			const uint64_t meta_offset = metadata.empty() ? 0 : map_offset + map_size;
+			const uint64_t meta_size = metadata.size();
+
+			uint64_t cursor = align_up(map_offset + map_size + meta_size, alignment);
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				entries[i].offset = align_up(cursor, alignment);
+				cursor = entries[i].offset + entries[i].size;
+			}
+
+			const uint64_t data_end = cursor;
+			const uint64_t ecc_offset = options.ecc_strength > 0 ? data_end : 0;
+			uint64_t parity_size = 0;
+			if (options.ecc_strength > 0)
+			{
+				const uint64_t k = 255 - options.ecc_strength;
+				parity_size = ((data_end + k - 1) / k) * options.ecc_strength;
+			}
+			const uint64_t file_size = data_end + parity_size;
+			if (file_size > static_cast<uint64_t>(SIZE_MAX) || entries.size() > UINT32_MAX)
+			{
+				std::cerr << "write_image: model is too large for this platform\n";
+				return false;
+			}
+
+			std::vector<uint8_t> image(static_cast<size_t>(file_size), 0);
+
+			// Tensor payloads, encoded straight into the image so they are only written once, and their
+			// checksums. The image starts zeroed, so the padding up to the block size is already in place.
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				float scale = 1.0f;
+				int32_t zero_point = 0;
+				encode_floats(tensors[i].type, tensors[i].values, tensors[i].elements, image.data() + entries[i].offset, scale, zero_point);
+				entries[i].scale = scale;
+				entries[i].zero_point = zero_point;
+				entries[i].crc32 = options.checksums ? crc32(image.data() + entries[i].offset, static_cast<size_t>(entries[i].size)) : 0;
+			}
+
+			// Tensor map
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				entries[i].serialize(image.data() + map_offset + i * tensor_entry_bytes);
+			}
+
+			// Metadata, directly after the map
+			if (!metadata.empty())
+			{
+				std::memcpy(image.data() + meta_offset, metadata.data(), metadata.size());
+			}
+
+			// Header, last, because its checksums cover everything above
+			header head;
+			head.checksum_algo = options.checksums ? checksum_crc32 : checksum_none;
+			head.ecc_scheme = options.ecc_strength > 0 ? ecc_reed_solomon : ecc_none;
+			head.ecc_strength = options.ecc_strength;
+			head.file_size = file_size;
+			head.map_offset = map_offset;
+			head.map_count = static_cast<uint32_t>(entries.size());
+			head.meta_offset = meta_offset;
+			head.meta_size = static_cast<uint32_t>(meta_size);
+			head.ecc_offset = ecc_offset;
+
+			if (options.checksums)
+			{
+				const uint64_t directory_end = meta_size > 0 ? meta_offset + meta_size : map_offset + map_size;
+				head.map_crc32 = crc32(image.data() + map_offset, static_cast<size_t>(directory_end - map_offset));
+			}
+
+			uint8_t header_data[header_bytes];
+			head.header_crc32 = 0;
+			head.serialize(header_data);
+			if (options.checksums)
+			{
+				head.header_crc32 = header_checksum(header_data, header_bytes);
+				head.serialize(header_data);
+			}
+			std::memcpy(image.data(), header_data, header_bytes);
+
+			// Parity covers everything before it, so it is added after the header is final
+			if (options.ecc_strength > 0)
+			{
+				std::vector<uint8_t> parity;
+				if (!ecc_parity(image.data(), ecc_offset, options.ecc_strength, parity) || parity.size() != static_cast<size_t>(parity_size))
+				{
+					std::cerr << "write_image: failed to compute the error correction parity\n";
+					return false;
+				}
+				std::memcpy(image.data() + ecc_offset, parity.data(), parity.size());
+			}
+
+			std::ofstream file(location, std::ios::binary | std::ios::trunc);
 			if (!file.is_open())
 			{
-				std::cerr << "new_bin: failed to reopen \"" << location << "\"\n";
-				return;
+				std::cerr << "write_image: failed to open \"" << location << "\"\n";
+				return false;
 			}
-
-			// version
-			uint32_t version = 1;
-			file.write(reinterpret_cast<char *>(&version), sizeof(version));
+			file.write(reinterpret_cast<const char *>(image.data()), static_cast<std::streamsize>(image.size()));
 			if (!file)
 			{
-				std::cerr << "new_bin: error writing version\n";
-				return;
+				std::cerr << "write_image: failed to write \"" << location << "\"\n";
+				return false;
+			}
+			return true;
+		}
+		// The same, from tensors held by value
+		inline bool write_image(const char *location, const std::vector<tensor_data> &tensors, const std::vector<uint8_t> &metadata, const save_options &options)
+		{
+			std::vector<tensor_view> views(tensors.size());
+			for (size_t i = 0; i < tensors.size(); i++)
+			{
+				views[i].layer = tensors[i].layer;
+				views[i].role = tensors[i].role;
+				views[i].type = tensors[i].type;
+				views[i].values = tensors[i].values.data();
+				views[i].elements = tensors[i].values.size();
+			}
+			return write_image(location, views, metadata, options);
+		}
+		// ---------- network metadata ----------
+
+		// Builds the metadata blob of a network: the architecture records, then any tier one info
+		inline std::vector<uint8_t> build_metadata(uint32_t input_size, const std::vector<layer_info> &layers, const model_info &info)
+		{
+			std::vector<uint8_t> meta;
+
+			uint8_t payload[8];
+			put_u32(payload, input_size);
+			metadata_add(meta, tag_input_size, payload, 4);
+
+			std::vector<uint8_t> table(4 + layers.size() * 12, 0);
+			put_u32(table.data(), static_cast<uint32_t>(layers.size()));
+			for (size_t i = 0; i < layers.size(); i++)
+			{
+				put_u32(table.data() + 4 + i * 12, layers[i].input_size);
+				put_u32(table.data() + 8 + i * 12, layers[i].output_size);
+				put_u32(table.data() + 12 + i * 12, layers[i].activation);
+			}
+			metadata_add(meta, tag_layer_table, table.data(), static_cast<uint32_t>(table.size()));
+
+			if (!info.name.empty())
+			{
+				metadata_add_string(meta, tag_name, info.name);
+			}
+			if (!info.description.empty())
+			{
+				metadata_add_string(meta, tag_description, info.description);
+			}
+			if (!info.license.empty())
+			{
+				metadata_add_string(meta, tag_license, info.license);
+			}
+			if (!info.producer.empty())
+			{
+				metadata_add_string(meta, tag_producer, info.producer);
+			}
+			if (info.created != 0)
+			{
+				put_u64(payload, info.created);
+				metadata_add(meta, tag_created, payload, 8);
+			}
+			if (info.has_training)
+			{
+				uint8_t training[20] = {0};
+				put_u32(training + 0, info.training.seed);
+				put_u32(training + 4, info.training.epochs);
+				put_f32(training + 8, info.training.learning_rate);
+				put_f32(training + 12, info.training.final_loss);
+				put_u32(training + 16, info.training.samples);
+				metadata_add(meta, tag_training, training, 20);
 			}
 
-			// blocks
-			uint32_t blocks = 0;
-			file.write(reinterpret_cast<char *>(&blocks), sizeof(blocks));
-			if (!file)
+			return meta;
+		}
+
+		// Reads the two architecture records every network file must carry
+		inline bool read_architecture(const uint8_t *meta, size_t size, uint32_t &input_size, std::vector<layer_info> &layers)
+		{
+			std::vector<metadata_record> records;
+			if (!metadata_parse(meta, size, records))
 			{
-				std::cerr << "new_bin: error writing blocks\n";
-				return;
+				return false;
 			}
 
-			// config size
-			uint32_t config_size = 0;
-			file.write(reinterpret_cast<char *>(&config_size), sizeof(config_size));
-			if (!file)
+			metadata_record record;
+			if (!metadata_find(records, tag_input_size, record) || record.length != 4)
 			{
-				std::cerr << "new_bin: error writing config_size\n";
-				return;
+				return false;
 			}
+			input_size = get_u32(record.payload);
+
+			if (!metadata_find(records, tag_layer_table, record) || record.length < 4)
+			{
+				return false;
+			}
+			const uint32_t count = get_u32(record.payload);
+			if (count > (record.length - 4) / 12)
+			{
+				return false;
+			}
+			layers.resize(count);
+			for (uint32_t i = 0; i < count; i++)
+			{
+				layers[i].input_size = get_u32(record.payload + 4 + i * 12);
+				layers[i].output_size = get_u32(record.payload + 8 + i * 12);
+				layers[i].activation = get_u32(record.payload + 12 + i * 12);
+			}
+
+			return true;
+		}
+
+		// Corrects a whole image byte for byte. Works even when the header or map checksums fail, as
+		// long as the magic and the error correction fields can still be read.
+		inline bool repair_bytes(std::vector<uint8_t> &bytes, uint32_t &corrected)
+		{
+			corrected = 0;
+			if (bytes.size() < header_bytes || get_u32(bytes.data()) != format_magic)
+			{
+				return false;
+			}
+			const uint8_t ecc_scheme = bytes[13];
+			const uint8_t ecc_strength = bytes[14];
+			const uint64_t ecc_offset = get_u64(bytes.data() + 56);
+			if (ecc_scheme != ecc_reed_solomon || ecc_offset == 0 || ecc_offset >= bytes.size())
+			{
+				return false;
+			}
+			if (ecc_strength < 2 || ecc_strength > 254 || (ecc_strength & 1) != 0)
+			{
+				return false;
+			}
+			const uint64_t k = 255 - ecc_strength;
+			const uint64_t codewords = (ecc_offset + k - 1) / k;
+			if (codewords * ecc_strength != bytes.size() - ecc_offset)
+			{
+				return false;
+			}
+
+			const int result = ecc_correct(bytes.data(), ecc_offset, bytes.data() + ecc_offset, ecc_strength);
+			if (result < 0)
+			{
+				return false;
+			}
+			corrected = static_cast<uint32_t>(result);
+			return true;
+		}
+
+		// ---------- reading ----------
+
+		// A validated view of a v3 image. `parse` works on a caller owned buffer (zero copy, nothing
+		// allocated); `load` reads a file into `storage` and then parses it.
+		struct image
+		{
+			std::vector<uint8_t> storage;
+			const uint8_t *data = nullptr;
+			size_t size = 0;
+			header head;
+
+			bool parse(const uint8_t *buffer, size_t buffer_size)
+			{
+				data = nullptr;
+				size = 0;
+				if (buffer == nullptr || !head.parse(buffer, buffer_size))
+				{
+					return false;
+				}
+
+				const uint64_t data_end = head.ecc_scheme == ecc_reed_solomon ? head.ecc_offset : head.file_size;
+				const uint64_t map_end = head.map_offset + static_cast<uint64_t>(head.map_count) * tensor_entry_bytes;
+				const uint64_t directory_end = head.meta_size > 0 ? head.meta_offset + head.meta_size : map_end;
+
+				for (uint32_t i = 0; i < head.map_count; i++)
+				{
+					tensor_entry entry;
+					if (!entry.parse(buffer + head.map_offset + static_cast<uint64_t>(i) * tensor_entry_bytes))
+					{
+						return false;
+					}
+					const uint64_t packed = dtype_packed_bytes(static_cast<dtype>(entry.type), entry.elements);
+					if (entry.size < packed || entry.offset < directory_end || entry.offset > data_end || entry.size > data_end - entry.offset)
+					{
+						return false;
+					}
+				}
+
+				data = buffer;
+				size = buffer_size;
+				return true;
+			}
+
+			bool load(const char *location)
+			{
+				std::ifstream file(location, std::ios::binary | std::ios::ate);
+				if (!file.is_open())
+				{
+					return false;
+				}
+				const std::streamoff length = file.tellg();
+				if (length <= 0)
+				{
+					return false;
+				}
+				storage.resize(static_cast<size_t>(length));
+				file.seekg(0, std::ios::beg);
+				file.read(reinterpret_cast<char *>(storage.data()), static_cast<std::streamsize>(storage.size()));
+				if (!file)
+				{
+					return false;
+				}
+				return parse(storage.data(), storage.size());
+			}
+
+			const uint8_t *metadata() const
+			{
+				return head.meta_size > 0 ? data + head.meta_offset : nullptr;
+			}
+
+			bool entry_at(uint32_t index, tensor_entry &out) const
+			{
+				if (data == nullptr || index >= head.map_count)
+				{
+					return false;
+				}
+				return out.parse(data + head.map_offset + static_cast<uint64_t>(index) * tensor_entry_bytes);
+			}
+
+			bool find(uint16_t layer, uint8_t role, tensor_entry &out) const
+			{
+				for (uint32_t i = 0; i < head.map_count; i++)
+				{
+					tensor_entry entry;
+					if (entry_at(i, entry) && entry.layer == layer && entry.role == role)
+					{
+						out = entry;
+						return true;
+					}
+				}
+				return false;
+			}
+
+			bool verify_directory() const
+			{
+				if (data == nullptr)
+				{
+					return false;
+				}
+				if (head.checksum_algo != checksum_crc32)
+				{
+					return true;
+				}
+				const uint64_t map_end = head.map_offset + static_cast<uint64_t>(head.map_count) * tensor_entry_bytes;
+				const uint64_t directory_end = head.meta_size > 0 ? head.meta_offset + head.meta_size : map_end;
+				return crc32(data + head.map_offset, static_cast<size_t>(directory_end - head.map_offset)) == head.map_crc32;
+			}
+
+			bool verify_tensor(const tensor_entry &entry) const
+			{
+				if (data == nullptr)
+				{
+					return false;
+				}
+				if (head.checksum_algo != checksum_crc32)
+				{
+					return true;
+				}
+				return crc32(data + entry.offset, static_cast<size_t>(entry.size)) == entry.crc32;
+			}
+
+			bool verify() const
+			{
+				if (!verify_directory())
+				{
+					return false;
+				}
+				for (uint32_t i = 0; i < head.map_count; i++)
+				{
+					tensor_entry entry;
+					if (!entry_at(i, entry) || !verify_tensor(entry))
+					{
+						return false;
+					}
+				}
+				return true;
+			}
+
+			// Verifies the tensor's checksum, then dequantises it into floats
+			bool tensor_to_floats(const tensor_entry &entry, std::vector<float> &out) const
+			{
+				if (!verify_tensor(entry))
+				{
+					return false;
+				}
+				decode_floats(static_cast<dtype>(entry.type), data + entry.offset, entry.elements, entry.scale, entry.zero_point, out);
+				return true;
+			}
+
+			// Corrects a copy of the image against its parity section. `corrected` counts the repaired bytes.
+			bool repair(std::vector<uint8_t> &out, uint32_t &corrected) const
+			{
+				corrected = 0;
+				if (data == nullptr)
+				{
+					return false;
+				}
+				out.assign(data, data + size);
+				return repair_bytes(out, corrected);
+			}
+		};
+		// Reads the tier one metadata of a v3 file. Returns false when the file is not a readable v3 image.
+		inline bool read_model_info(const char *location, model_info &out)
+		{
+			image view;
+			if (!view.load(location))
+			{
+				return false;
+			}
+			std::vector<metadata_record> records;
+			if (!metadata_parse(view.metadata(), view.head.meta_size, records))
+			{
+				return false;
+			}
+
+			metadata_record record;
+			if (metadata_find(records, tag_name, record))
+			{
+				out.name.assign(reinterpret_cast<const char *>(record.payload), record.length);
+			}
+			if (metadata_find(records, tag_description, record))
+			{
+				out.description.assign(reinterpret_cast<const char *>(record.payload), record.length);
+			}
+			if (metadata_find(records, tag_license, record))
+			{
+				out.license.assign(reinterpret_cast<const char *>(record.payload), record.length);
+			}
+			if (metadata_find(records, tag_producer, record))
+			{
+				out.producer.assign(reinterpret_cast<const char *>(record.payload), record.length);
+			}
+			if (metadata_find(records, tag_created, record) && record.length == 8)
+			{
+				out.created = get_u64(record.payload);
+			}
+			if (metadata_find(records, tag_training, record) && record.length == 20)
+			{
+				out.has_training = true;
+				out.training.seed = get_u32(record.payload + 0);
+				out.training.epochs = get_u32(record.payload + 4);
+				out.training.learning_rate = get_f32(record.payload + 8);
+				out.training.final_loss = get_f32(record.payload + 12);
+				out.training.samples = get_u32(record.payload + 16);
+			}
+
+			return true;
 		}
 	}
 
@@ -507,12 +2278,14 @@ namespace neutron
 				std::vector<float> biases;
 				uint32_t input_size;
 				uint32_t output_size;
+				helper::activation_type activation = helper::activation_type::relu;
 			};
 			struct output
 			{
 				std::vector<float> outputs;
 				std::vector<float> activations;
 				std::vector<float> pre_activations;
+				std::vector<float> inputs; // Kept so backpropagation can gradient the first layer
 			};
 			struct backprop_gradients
 			{
@@ -521,35 +2294,34 @@ namespace neutron
 			};
 
 			std::vector<layer> layers;
-			std::vector<uint32_t> config_data;
 
 			network() = default;
-			// Creates an initialized, untrained neural network with the amount of layers being the amount of items in an array, and each item's value being the amount of neurons in that layer and the first layer being excluded as the input size.
-			network(std::vector<uint32_t> layer_sizes)
+			// Creates an initialized, untrained neural network with the amount of layers being the amount of items in an array, and each item's value being the amount of neurons in that layer and the first layer being excluded as the input size. Initialized from a random seed.
+			network(std::vector<uint32_t> layer_sizes) : network(layer_sizes, std::random_device{}()) {}
+			// Same as above, but initialized from a known seed so the starting weights are reproducible.
+			network(std::vector<uint32_t> layer_sizes, unsigned int seed)
 			{
 				size_t length = layer_sizes.size();
 				if (length < 2)
 				{
 					std::cerr << "create_network: provided network is too small\n";
+					if (length == 0)
+					{
+						return; // Nothing to name an input size after
+					}
 				}
 
-				std::mt19937 gen(std::random_device{}());
-				config_data.resize(1);
-				config_data[0] = layer_sizes[0]; // Set input size
+				std::mt19937 gen(seed);
 
 				std::vector<layer> new_layers;
 
-				if (layer_sizes[1] == 0)
-				{
-					std::cerr << "create_network: layer 0 has zero neurons\n";
-				}
 				for (size_t i = 1; i < length; i++)
 				{
-					size_t i_minus_one = i - 1;
-					if (i_minus_one < 0)
+					if (layer_sizes[i] == 0)
 					{
-						i_minus_one = layer_sizes[0];
-					} // Set to input size
+						std::cerr << "create_network: layer " << (i - 1) << " has zero neurons\n";
+					}
+					size_t i_minus_one = i - 1;
 					neutron::network::layer hidden_layer;
 					hidden_layer.input_size = layer_sizes[i_minus_one];
 					hidden_layer.output_size = layer_sizes[i];
@@ -566,196 +2338,264 @@ namespace neutron
 
 				layers = new_layers;
 			}
-			// Saves or creates a neural network in the provided location. Will overwrite without confirmation.
-			void save_network(char *location)
+			// Saves the network to a v3 .neu file. Will overwrite without confirmation.
+			void save_network(const char *location)
 			{
-				if (layers.size() < 2)
+				neutron::binary::save_options options;
+				save_network(location, options);
+			}
+			// Saves the network with the given encoding options and tier one metadata
+			void save_network(const char *location, const neutron::binary::save_options &options)
+			{
+				if (layers.empty())
 				{
 					std::cerr << "save_network: provided network is too small\n";
 					return;
 				}
+				if (layers.size() > UINT16_MAX)
+				{
+					std::cerr << "save_network: too many layers for the file format\n";
+					return;
+				}
 
-				neutron::binary::new_bin(location);
+				std::vector<neutron::binary::tensor_view> tensors;
+				std::vector<neutron::binary::layer_info> description;
+				tensors.reserve(layers.size() * 2);
+				description.reserve(layers.size());
 
-				neutron::binary::overwrite_config(location, config_data);
-
-				size_t block = 0;
 				for (size_t i = 0; i < layers.size(); i++)
 				{
-					if (layers[i].weights.size() == 0)
+					if (layers[i].weights.size() != static_cast<size_t>(layers[i].input_size) * layers[i].output_size || layers[i].biases.size() != layers[i].output_size)
 					{
-						std::cerr << "save_network: layer " << i << "'s # of weights is 0\n";
+						std::cerr << "save_network: layer " << i << "'s weights or biases do not match its dimensions\n";
 						return;
 					}
-					neutron::binary::write_block(location, block, layers[i].weights);
-					block++;
-					if (layers[i].biases.size() == 0)
-					{
-						std::cerr << "save_network: layer " << i << "'s # of biases is 0\n";
-						return;
-					}
-					neutron::binary::write_block(location, block, layers[i].biases);
-					block++;
+
+					// Views of the layer's own vectors, so saving does not copy every weight first
+					neutron::binary::tensor_view weights;
+					weights.layer = static_cast<uint16_t>(i);
+					weights.role = static_cast<uint8_t>(neutron::binary::role::weights);
+					weights.type = options.weights_dtype;
+					weights.values = layers[i].weights.data();
+					weights.elements = layers[i].weights.size();
+					tensors.push_back(weights);
+
+					neutron::binary::tensor_view biases;
+					biases.layer = static_cast<uint16_t>(i);
+					biases.role = static_cast<uint8_t>(neutron::binary::role::biases);
+					biases.type = options.biases_dtype;
+					biases.values = layers[i].biases.data();
+					biases.elements = layers[i].biases.size();
+					tensors.push_back(biases);
+
+					neutron::binary::layer_info info;
+					info.input_size = layers[i].input_size;
+					info.output_size = layers[i].output_size;
+					info.activation = static_cast<uint32_t>(layers[i].activation);
+					description.push_back(info);
+				}
+
+				const std::vector<uint8_t> metadata = neutron::binary::build_metadata(layers[0].input_size, description, options.info);
+				if (!neutron::binary::write_image(location, tensors, metadata, options))
+				{
+					std::cerr << "save_network: failed to write \"" << location << "\"\n";
 				}
 			}
-			// Reads the neural network at a given location and returns it in the `neutron::network` struct.
-			static network read_network(char *location)
+
+			// Reads a v3 .neu file at a given location and returns it in the `neutron::network` struct.
+			static network read_network(const char *location)
 			{
-				neutron::binary::header header = neutron::binary::read_metadata(location);
-				neutron::network new_network = network();
-				new_network.layers.resize(header.blocks / 2);
-
-				new_network.config_data.resize(header.config_size);
-				new_network.config_data = header.config_data;
-
-				uint32_t pointer = 0;
-
-				// Loop through layers
-				for (uint32_t layer = 0; layer < (header.blocks / 2); layer++)
+				neutron::binary::image view;
+				if (!view.load(location))
 				{
-					new_network.layers[layer].weights = neutron::binary::read_block(location, pointer);
-					pointer++;
-					new_network.layers[layer].biases = neutron::binary::read_block(location, pointer);
-					pointer++;
+					std::cerr << "read_network: \"" << location << "\" is not a valid v3 neutron file\n";
+					return neutron::network{};
+				}
+				if (!view.verify_directory())
+				{
+					std::cerr << "read_network: the map of \"" << location << "\" failed its checksum\n";
+					return neutron::network{};
 				}
 
-				new_network.layers[0].input_size = header.config_data[0];
-				new_network.layers[0].output_size = new_network.layers[0].biases.size();
-
-				for (uint32_t layer = 1; layer < new_network.layers.size(); layer++)
+				uint32_t input_size = 0;
+				std::vector<neutron::binary::layer_info> description;
+				if (!neutron::binary::read_architecture(view.metadata(), view.head.meta_size, input_size, description))
 				{
-					new_network.layers[layer].input_size = new_network.layers[layer - 1].biases.size();
+					std::cerr << "read_network: \"" << location << "\" has no readable architecture metadata\n";
+					return neutron::network{};
+				}
+				if (description.empty())
+				{
+					std::cerr << "read_network: \"" << location << "\" holds no layers\n";
+					return neutron::network{};
+				}
+				if (description[0].input_size != input_size)
+				{
+					std::cerr << "read_network: \"" << location << "\" has an input size that does not match its first layer\n";
+					return neutron::network{};
+				}
 
-					new_network.layers[layer].output_size = new_network.layers[layer].biases.size();
+				neutron::network new_network;
+				new_network.layers.resize(description.size());
+
+				for (size_t i = 0; i < description.size(); i++)
+				{
+					network::layer &layer = new_network.layers[i];
+					layer.input_size = description[i].input_size;
+					layer.output_size = description[i].output_size;
+					if (description[i].activation > static_cast<uint32_t>(helper::activation_type::linear))
+					{
+						std::cerr << "read_network: layer " << i << " has an unknown activation code " << description[i].activation << ", using relu\n";
+						layer.activation = helper::activation_type::relu;
+					}
+					else
+					{
+						layer.activation = static_cast<helper::activation_type>(description[i].activation);
+					}
+
+					neutron::binary::tensor_entry weights;
+					neutron::binary::tensor_entry biases;
+					if (!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(neutron::binary::role::weights), weights) ||
+						!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(neutron::binary::role::biases), biases))
+					{
+						std::cerr << "read_network: layer " << i << " is missing a weights or biases tensor\n";
+						return neutron::network{};
+					}
+					if (weights.elements != static_cast<uint64_t>(layer.input_size) * layer.output_size || biases.elements != layer.output_size)
+					{
+						std::cerr << "read_network: layer " << i << "'s tensors do not match its dimensions\n";
+						return neutron::network{};
+					}
+					if (!view.tensor_to_floats(weights, layer.weights) || !view.tensor_to_floats(biases, layer.biases))
+					{
+						std::cerr << "read_network: layer " << i << " failed its checksum\n";
+						return neutron::network{};
+					}
 				}
 
 				return new_network;
 			}
-			// Passes inputs through a neural network and returns the outputs.
-			output forward_pass(std::vector<float> inputs)
+
+			/*
+				Scratch space for a training loop. Pass one to train_step and after the first step the
+				loop does no heap allocation at all, which is what matters on a microcontroller.
+			*/
+			struct train_workspace
 			{
-				if (layers.empty())
+				output forward;
+				backprop_gradients gradients;
+				std::vector<float> delta;
+				std::vector<float> next;
+			};
+
+			// Passes inputs through a neural network and returns the outputs.
+			output forward_pass(const std::vector<float> &inputs)
+			{
+				neutron::network::output result;
+				if (!forward_pass_into(inputs, result))
 				{
-					std::cerr << "forward_pass: network has no layers\n";
 					return neutron::network::output{};
 				}
-				if (inputs.size() != layers[0].input_size)
-				{
-					std::cerr << "forward_pass: inputs do not match that of the provided neural network\n";
-					return neutron::network::output{};
-				}
-
-				// Initialize the forward pass's outputs
-				neutron::network::output fp_output;
-
-				// Starting activations are just the inputs
-				fp_output.outputs = inputs;
-
-				// Loop through the layers
-				for (size_t i = 0; i < layers.size(); i++)
-				{
-					neutron::network::layer layer = layers[i];
-
-					// Allocate space for output activations of this layer
-					std::vector<float> next_activations(layer.output_size, 0.0f);
-
-					// Loop through the neurons
-					for (size_t j = 0; j < layer.output_size; j++)
-					{
-
-						// Start the sum with the bias
-						float sum = layer.biases[j];
-
-						// Add each input * their respective weight
-						for (size_t k = 0; k < layer.input_size; k++)
-						{
-							sum += fp_output.outputs[k] * layer.weights[j * layer.input_size + k]; // Flat array
-						}
-
-						// Save pre-activation sum
-						fp_output.pre_activations.push_back(sum);
-
-						// Activation function
-						next_activations[j] = helper::activation_function(sum);
-
-						// Save activation
-						fp_output.activations.push_back(next_activations[j]);
-					}
-
-					// These outputs become inputs for the next layer
-					fp_output.outputs = std::move(next_activations);
-				}
-
-				return fp_output;
+				return result;
+			}
+			// Same, but fills `result` and reuses whatever buffers it already has, so an inference loop
+			// can run without allocating. Returns false when the inputs do not fit the network.
+			bool forward_pass(const std::vector<float> &inputs, output &result)
+			{
+				return forward_pass_into(inputs, result);
 			}
 			// Compares forward pass output to the target output and calculates how to nudge the neural network closer to the correct output.
-			backprop_gradients backpropagation(neutron::network::output output, std::vector<float> target_output)
+			backprop_gradients backpropagation(const neutron::network::output &output, const std::vector<float> &target_output)
 			{
-				// Basic checks
-				if (output.activations.empty())
+				neutron::network::backprop_gradients result;
+				std::vector<float> delta;
+				std::vector<float> next;
+				if (!backpropagation_into(output, target_output, result, delta, next))
 				{
-					std::cerr << "backpropagation: activations array is empty\n";
 					return neutron::network::backprop_gradients{};
 				}
-				if (output.pre_activations.empty())
+				return result;
+			}
+			// Applies a set of gradients to the network's weights and biases: value -= learning_rate * gradient
+			void apply_gradients(const backprop_gradients &gradients, float learning_rate)
+			{
+				if (gradients.weights.size() != layers.size() || gradients.biases.size() != layers.size())
 				{
-					std::cerr << "backpropagation: pre-activations array is empty\n";
-					return neutron::network::backprop_gradients{};
-				}
-				if (target_output.size() != layers[layers.size()].output_size)
-				{
-					std::cerr << "backpropagation: target outputs do not match that of the provided neural network\n";
-					return neutron::network::backprop_gradients{};
-				}
-				// Count neurons to check if they match the amount of activations and pre-activations
-				int neurons = 0;
-				for (int i = 0; i < layers.size(); i++)
-					neurons += layers[i].biases.size();
-				if (output.activations.size() != neurons)
-				{
-					std::cerr << "backpropagation: activations array does not match the provided network\n";
-					return neutron::network::backprop_gradients{};
-				}
-				if (output.pre_activations.size() != neurons)
-				{
-					std::cerr << "backpropagation: pre-activations array does not match the provided network\n";
-					return neutron::network::backprop_gradients{};
+					std::cerr << "apply_gradients: the gradients do not have one entry per layer\n";
+					return;
 				}
 
-				backprop_gradients result;
-
-				// Create matrices from vector arrays
-				helper::matrix m_output = helper::matrix(1, output.outputs.size(), output.outputs);
-				helper::matrix m_target_output = helper::matrix(1, target_output.size(), target_output);
-				helper::matrix m_activations = helper::matrix(1, output.activations.size(), output.activations);
-				helper::matrix m_pre_activations = helper::matrix(1, output.pre_activations.size(), output.pre_activations);
-
-				// Create temporary buffers to keep gradients in their matrix forms
-				std::vector<helper::matrix> bias_error;
-				std::vector<helper::matrix> weight_error;
-
-				// Do the output layer seperately
-				helper::matrix output_bias_error = (m_output - m_target_output).element(m_pre_activations.map(helper::activation_function_derivative));
-				helper::matrix output_weight_error = output_bias_error.dot(m_activations.transpose());
-
-				bias_error.push_back(output_bias_error);
-				weight_error.push_back(output_weight_error);
-
-				for (uint32_t i = layers.size() - 2, v = 1; i > 0; i -= 1, v++)
+				// Checked up front so a mismatched gradient cannot be half applied
+				for (size_t i = 0; i < layers.size(); i++)
 				{
-					// Test matrix creation with data
-					// Make matrix.getrow() / .getcolumn()
-					// helper::matrix bias_error = helper::matrix(1, layers[i].weights.size(), layers[i].weights).dot(bias_error[v - 1]).element(m_pre_activations.map(helper::activation_function_derivative));
-					// helper::matrix weight_error = bias_error.dot(m_activations.transpose());
+					if (gradients.weights[i].size() != layers[i].weights.size() || gradients.biases[i].size() != layers[i].biases.size())
+					{
+						std::cerr << "apply_gradients: layer " << i << "'s gradients do not match its dimensions\n";
+						return;
+					}
+				}
+
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					float *weights = layers[i].weights.data();
+					const float *weight_gradients = gradients.weights[i].data();
+					const size_t weight_count = layers[i].weights.size();
+					for (size_t j = 0; j < weight_count; j++)
+					{
+						weights[j] -= learning_rate * weight_gradients[j];
+					}
+
+					float *biases = layers[i].biases.data();
+					const float *bias_gradients = gradients.biases[i].data();
+					const size_t bias_count = layers[i].biases.size();
+					for (size_t j = 0; j < bias_count; j++)
+					{
+						biases[j] -= learning_rate * bias_gradients[j];
+					}
 				}
 			}
+			// Runs one forward pass, backpropagates the error and applies the gradients to the network.
+			// Returns the mean loss over the output neurons of the prediction that was just made, or -1.0f
+			// when the step was refused.
+			float train_step(const std::vector<float> &inputs, const std::vector<float> &target, float learning_rate)
+			{
+				train_workspace workspace;
+				return train_step(inputs, target, learning_rate, workspace);
+			}
+			// Same, but reusing a workspace so repeated steps do not allocate
+			float train_step(const std::vector<float> &inputs, const std::vector<float> &target, float learning_rate, train_workspace &workspace)
+			{
+				if (!forward_pass_into(inputs, workspace.forward))
+				{
+					std::cerr << "train_step: the forward pass failed\n";
+					return -1.0f;
+				}
+
+				if (!backpropagation_into(workspace.forward, target, workspace.gradients, workspace.delta, workspace.next))
+				{
+					std::cerr << "train_step: the backpropagation failed\n";
+					return -1.0f;
+				}
+
+				float loss = 0.0f;
+				const std::vector<float> &outputs = workspace.forward.outputs;
+				for (size_t i = 0; i < target.size(); i++)
+				{
+					loss += helper::loss_function(outputs[i], target[i]);
+				}
+				loss /= static_cast<float>(target.size());
+
+				apply_gradients(workspace.gradients, learning_rate);
+				return loss;
+			}
+
 			// Prints out the contents of a neural network.
 			void output_network()
 			{
 				std::cout << "layers: " << layers.size() << "\n\n";
-				for (int i = 0; i < layers.size(); i++)
+				for (size_t i = 0; i < layers.size(); i++)
 				{
-					int digits = (i == 0) ? 1 : (int)std::log10(abs(i)) + 1;
+					int digits = (i == 0) ? 1 : (int)std::log10((double)i) + 1;
 					std::cout << i;
 					for (int i = 0; i < 4 - digits; ++i)
 						std::cout << ' ';
@@ -772,6 +2612,277 @@ namespace neutron
 					}
 					std::cout << "\n\n";
 				}
+			}
+		private:
+			// Fills `result` with the activations of a forward pass, reusing whatever buffers it already has
+			bool forward_pass_into(const std::vector<float> &inputs, output &result)
+			{
+				if (layers.empty())
+				{
+					std::cerr << "forward_pass: network has no layers\n";
+					return false;
+				}
+				if (inputs.size() != layers[0].input_size)
+				{
+					std::cerr << "forward_pass: inputs do not match that of the provided neural network\n";
+					return false;
+				}
+
+				result.inputs = inputs;
+				result.activations.clear();
+				result.pre_activations.clear();
+
+				// One activation and one pre-activation per neuron of every layer
+				size_t neurons = 0;
+				for (const layer &current : layers)
+				{
+					neurons += current.output_size;
+				}
+				result.activations.reserve(neurons);
+				result.pre_activations.reserve(neurons);
+
+				size_t offset = 0;
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					const layer &current = layers[i];
+
+					// The previous layer's activations live in `result.activations`, the inputs in `result.inputs`
+					const float *layer_inputs = (i == 0) ? result.inputs.data() : result.activations.data() + offset - layers[i - 1].output_size;
+					const float *weights = current.weights.data();
+					const float *biases = current.biases.data();
+
+					// The sums first, then the activation in one pass over the layer: a switch here beats a
+					// function pointer per neuron and lets the relu pass vectorise
+					for (size_t j = 0; j < current.output_size; j++)
+					{
+						const float sum = biases[j] + helper::dot(layer_inputs, weights + j * current.input_size, current.input_size);
+						result.pre_activations.push_back(sum);
+						result.activations.push_back(sum);
+					}
+
+					float *activations = result.activations.data() + offset;
+					switch (current.activation)
+					{
+					case helper::activation_type::relu:
+						for (size_t j = 0; j < current.output_size; j++)
+						{
+							activations[j] = std::max(0.0f, activations[j]);
+						}
+						break;
+					case helper::activation_type::linear:
+						break; // the sums are already the activations
+					default:
+					{
+						const helper::activation_fn activate = helper::activation_for(current.activation);
+						for (size_t j = 0; j < current.output_size; j++)
+						{
+							activations[j] = activate(activations[j]);
+						}
+						break;
+					}
+					}
+
+					offset += current.output_size;
+				}
+
+				// The last layer's activations are the network's outputs
+				const size_t last_offset = offset - layers.back().output_size;
+				result.outputs.assign(result.activations.begin() + static_cast<std::ptrdiff_t>(last_offset), result.activations.end());
+				return true;
+			}
+			// Fills `result` with the gradients of a forward pass, reusing whatever buffers it already has
+			bool backpropagation_into(const neutron::network::output &output, const std::vector<float> &target_output, backprop_gradients &result, std::vector<float> &delta, std::vector<float> &next)
+			{
+				// Basic checks
+				if (output.activations.empty())
+				{
+					std::cerr << "backpropagation: activations array is empty\n";
+					return false;
+				}
+				if (output.pre_activations.empty())
+				{
+					std::cerr << "backpropagation: pre-activations array is empty\n";
+					return false;
+				}
+				if (layers.empty())
+				{
+					std::cerr << "backpropagation: network has no layers\n";
+					return false;
+				}
+				if (target_output.size() != layers.back().output_size)
+				{
+					std::cerr << "backpropagation: target outputs do not match that of the provided neural network\n";
+					return false;
+				}
+				if (output.outputs.size() != layers.back().output_size)
+				{
+					std::cerr << "backpropagation: outputs do not match that of the provided neural network\n";
+					return false;
+				}
+				if (output.inputs.size() != layers[0].input_size)
+				{
+					std::cerr << "backpropagation: inputs do not match that of the provided neural network\n";
+					return false;
+				}
+				// Count neurons to check if they match the amount of activations and pre-activations,
+				// and make sure every layer is internally consistent before reading it
+				size_t neurons = 0;
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					if (layers[i].weights.size() != static_cast<size_t>(layers[i].input_size) * layers[i].output_size)
+					{
+						std::cerr << "backpropagation: layer " << i << "'s weights do not match its dimensions\n";
+						return false;
+					}
+					if (layers[i].biases.size() != layers[i].output_size)
+					{
+						std::cerr << "backpropagation: layer " << i << "'s biases do not match its dimensions\n";
+						return false;
+					}
+					if (i > 0 && layers[i].input_size != layers[i - 1].output_size)
+					{
+						std::cerr << "backpropagation: layer " << i << "'s input size does not match the previous layer\n";
+						return false;
+					}
+					neurons += layers[i].output_size;
+				}
+				if (output.activations.size() != neurons)
+				{
+					std::cerr << "backpropagation: activations array does not match the provided network\n";
+					return false;
+				}
+				if (output.pre_activations.size() != neurons)
+				{
+					std::cerr << "backpropagation: pre-activations array does not match the provided network\n";
+					return false;
+				}
+				result.weights.resize(layers.size());
+				result.biases.resize(layers.size());
+				size_t widest = 0;
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					result.weights[i].resize(layers[i].weights.size());
+					result.biases[i].resize(layers[i].output_size);
+					if (layers[i].output_size > widest)
+					{
+						widest = layers[i].output_size;
+					}
+				}
+				delta.resize(widest, 0.0f);
+				next.resize(widest, 0.0f);
+
+				/*
+					The output layer's error: how far off the prediction was, gated by the derivative of
+					the activation function. `offset` is where that layer starts in the flat arrays and
+					walks backwards with the loop.
+				*/
+				const size_t last = layers.size() - 1;
+				size_t offset = output.activations.size() - layers[last].output_size;
+				{
+					const float *pre_activations = output.pre_activations.data() + offset;
+					switch (layers[last].activation)
+					{
+					case helper::activation_type::relu:
+						for (size_t j = 0; j < layers[last].output_size; j++)
+						{
+							const float difference = output.outputs[j] - target_output[j];
+							delta[j] = pre_activations[j] > 0.0f ? difference : 0.0f;
+						}
+						break;
+					case helper::activation_type::linear:
+						for (size_t j = 0; j < layers[last].output_size; j++)
+						{
+							delta[j] = output.outputs[j] - target_output[j];
+						}
+						break;
+					default:
+					{
+						const helper::activation_fn derivative = helper::activation_derivative_for(layers[last].activation);
+						for (size_t j = 0; j < layers[last].output_size; j++)
+						{
+							delta[j] = (output.outputs[j] - target_output[j]) * derivative(pre_activations[j]);
+						}
+						break;
+					}
+					}
+				}
+
+				// Walk backwards through the layers, turning each layer's error into its gradients
+				for (size_t i = layers.size(); i-- > 0;)
+				{
+					const layer &current = layers[i];
+					const size_t in_size = current.input_size;
+					const size_t out_size = current.output_size;
+					const size_t previous_size = i == 0 ? 0 : layers[i - 1].output_size;
+					const size_t previous_offset = offset - previous_size;
+
+					// The activations that went into this layer. The first layer is fed the network's
+					// inputs rather than another layer's activations.
+					const float *previous_activations = (i == 0) ? output.inputs.data() : output.activations.data() + previous_offset;
+
+					// A neuron's bias gradient is its error, and a weight's gradient is the error of the
+					// neuron it feeds into multiplied by the activation it was given.
+					float *bias_gradient = result.biases[i].data();
+					float *weight_gradient = result.weights[i].data();
+					for (size_t j = 0; j < out_size; j++)
+					{
+						const float error = delta[j];
+						bias_gradient[j] = error;
+
+						float *gradient_row = weight_gradient + j * in_size;
+						for (size_t k = 0; k < in_size; k++)
+						{
+							gradient_row[k] = error * previous_activations[k];
+						}
+					}
+
+					if (i == 0)
+					{
+						break;
+					}
+
+					// Send this layer's error back through its weights, then gate it by the derivative of
+					// the previous layer's activation function. Adding whole weight rows keeps the memory
+					// access linear instead of striding down columns.
+					const float *weights = current.weights.data();
+					std::fill(next.begin(), next.begin() + static_cast<std::ptrdiff_t>(previous_size), 0.0f);
+					for (size_t j = 0; j < out_size; j++)
+					{
+						const float error = delta[j];
+						const float *row = weights + j * in_size;
+						for (size_t k = 0; k < previous_size; k++)
+						{
+							next[k] += row[k] * error;
+						}
+					}
+
+					const float *previous_pre_activations = output.pre_activations.data() + previous_offset;
+					switch (layers[i - 1].activation)
+					{
+					case helper::activation_type::relu:
+						for (size_t k = 0; k < previous_size; k++)
+						{
+							next[k] = previous_pre_activations[k] > 0.0f ? next[k] : 0.0f;
+						}
+						break;
+					case helper::activation_type::linear:
+						break; // the derivative is one, so the error passes straight through
+					default:
+					{
+						const helper::activation_fn previous_derivative = helper::activation_derivative_for(layers[i - 1].activation);
+						for (size_t k = 0; k < previous_size; k++)
+						{
+							next[k] *= previous_derivative(previous_pre_activations[k]);
+						}
+						break;
+					}
+					}
+
+					delta.swap(next);
+					offset = previous_offset;
+				}
+
+				return true;
 			}
 	};
 }

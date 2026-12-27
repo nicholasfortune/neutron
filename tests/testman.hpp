@@ -1,54 +1,52 @@
 #ifndef TESTMAN_HPP
 #define TESTMAN_HPP
 
-#include "iostream"
+#include "harness.hpp"
 #include "helper.hpp"
 #include "binary.hpp"
 #include "network.hpp"
+#include "cli.hpp"
 
 namespace testman
 {
-	const char *bold = "\033[1m";
-	const char *reset = "\033[0m";
-
-	const int total_tests = 3;
-	int tests_passed = 0;
-	int tests_done = 0;
-
-	inline void all_tests()
+	struct suite
 	{
-		tests_done++;
-		std::cout << bold << "testman: (" << tests_done << "/" << total_tests << ") running helper tests" << reset << std::endl;
-		if (helper::helper())
+		const char *name;
+		bool (*run)();
+	};
+
+	inline bool all_tests()
+	{
+		const std::vector<suite> suites = {
+			{"helper", helper::helper},
+			{"binary", binary::binary},
+			{"network", network::network},
+			{"cli", cli::cli},
+		};
+
+		uint32_t suites_passed = 0;
+		for (size_t i = 0; i < suites.size(); i++)
 		{
-			tests_passed++;
-		}
-		tests_done++;
-		std::cout << bold << "testman: (" << tests_done << "/" << total_tests << ") running binary tests" << reset << std::endl;
-		if (binary::binary())
-		{
-			tests_passed++;
+			std::cout << bold << "testman: (" << (i + 1) << "/" << suites.size() << ") running " << suites[i].name << " tests" << reset << std::endl;
+			if (suites[i].run())
+			{
+				suites_passed++;
+			}
 		}
 
-		tests_done++;
-		std::cout << bold << "testman: (" << tests_done << "/" << total_tests << ") running binary tests" << reset << std::endl;
-		if (network::network())
+		if (suites_passed == suites.size())
 		{
-			tests_passed++;
+			std::cout << std::endl
+					  << bold << "testman:" << reset << " all tests passed!" << std::endl
+					  << std::endl;
+			return true;
 		}
 
-		if (tests_passed == total_tests)
-		{
-			std::cout << std::endl
-				  << bold << "testman:" << reset << " all tests passed!" << std::endl
+		std::cout << std::endl
+				  << bold << "testman:" << reset << " " << (suites.size() - suites_passed) << " of " << suites.size()
+				  << " test suites finished with errors." << std::endl
 				  << std::endl;
-		}
-		else
-		{
-			std::cout << std::endl
-				  << bold << "testman:" << reset << " some tests finished with errors." << std::endl
-				  << std::endl;
-		}
+		return false;
 	}
 }
 

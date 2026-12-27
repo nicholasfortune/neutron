@@ -1,7 +1,17 @@
-**Index**,**Offset**,**Field**,**Type**,**Description**
-0,0 bytes or `0x00`,`id`,`uint32_t`,A uni
-1,4 bytes or `0x04`,`version`,`uint32_t`,Fixed-point version number stored in a 32-bit integer as hundredths. Ex: 105 = v1.05
-2,8 bytes or `0x08`,`header_checksum`,`uint32_t`,CRC32 checksum of the 32-byte header. Treated as zero during checksum computation.
-3,12 bytes or `0x0C`,`map_count`,`uint32_t`,The count of entries in the map
-4,16 bytes or `0x10`,`map_offset`,`uint64_t`,The offset of the first entry in the map
-5,24 bytes or `0x18`,`file_size`,`uint64_t`,The total size of the file used for validation
+**Offset**,**Size**,**Field**,**Type**,**Notes**
+0,4,`magic`,`char[4]`,"NEU3"
+4,4,`version`,`uint32_t`,Fixed point in hundredths: 300 = v3.00
+8,2,`header_size`,`uint16_t`,64 for v3; readers reject anything smaller
+10,2,`flags`,`uint16_t`,bit 0 = little-endian; all other bits must be 0
+12,1,`checksum_algo`,`uint8_t`,0 = none, 1 = CRC-32 (ISO-HDLC)
+13,1,`ecc_scheme`,`uint8_t`,0 = none, 1 = Reed-Solomon over GF(256)
+14,1,`ecc_strength`,`uint8_t`,parity bytes per codeword, 0 or an even number 2..254
+15,1,`reserved`,`uint8_t`,must be 0
+16,8,`file_size`,`uint64_t`,total size of the file, validated on read
+24,8,`map_offset`,`uint64_t`,start of the tensor map
+32,4,`map_count`,`uint32_t`,number of tensor entries
+36,4,`map_crc32`,`uint32_t`,CRC-32 of the map and the metadata that follows it
+40,8,`meta_offset`,`uint64_t`,0 or map_offset + map_count * 48
+48,4,`meta_size`,`uint32_t`,byte length of the metadata records
+52,4,`header_crc32`,`uint32_t`,CRC-32 of the header with this field treated as zero
+56,8,`ecc_offset`,`uint64_t`,start of the parity section, 0 when there is no ECC
