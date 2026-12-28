@@ -5,7 +5,11 @@
 #include "helper.hpp"
 #include "binary.hpp"
 #include "network.hpp"
+#include "precision.hpp"
+#include "parallel.hpp"
 #include "cli.hpp"
+#include "export.hpp"
+#include "mcu.hpp"
 
 namespace testman
 {
@@ -21,7 +25,11 @@ namespace testman
 			{"helper", helper::helper},
 			{"binary", binary::binary},
 			{"network", network::network},
+			{"precision", precision::precision},
+			{"parallel", parallel::parallel},
 			{"cli", cli::cli},
+			{"export", exporting::exporting},
+			{"mcu", mcu::mcu},
 		};
 
 		uint32_t suites_passed = 0;

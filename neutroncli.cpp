@@ -4,8 +4,13 @@
 #include <string>
 #include <chrono>
 #include <algorithm>
+#include <memory>
+#include <thread>
+#include <filesystem>
 #include "neutron.hpp"
 #include "dataset.hpp"
+#include "parallel.hpp"
+#include "export.hpp"
 #include "tests/testman.hpp"
 
 // Constants
@@ -120,10 +125,19 @@ struct train_settings
 	float learning_rate = 0.01f;
 	unsigned int seed = 0;
 	bool seeded = false;
+	uint32_t batch = 0;   // samples per weight update, 0 = not given on the command line
+	uint32_t threads = 0; // workers for batched training, 0 = not given on the command line
 	neutron::helper::activation_type output_activation = neutron::helper::activation_type::linear;
 	neutron::binary::save_options save;
 	std::string name;
 	std::string description;
+};
+// Everything the export command takes from the command line
+struct export_settings
+{
+	std::string calibration;  // CSV of samples used to pick the quantised model's scales
+	std::string vectors;      // optional CSV of samples to store as golden vectors
+	uint32_t weight_bits = 8; // 4, 8 or 16
 };
 // Turns a dtype name from the command line into its code
 bool convert_dtype(const std::string &name, neutron::binary::dtype &out)
@@ -175,8 +189,42 @@ bool train(const std::vector<char *> &arguments, const train_settings &settings)
 	// Hidden layers stay on relu, the output layer defaults to linear so it can predict negative values
 	neural_network.layers.back().activation = output_activation;
 
-	println("training " + describe_layers(layer_sizes) + " on " + std::to_string(data.inputs.size()) + " samples for " + std::to_string(epochs) + " epochs");
+	/*
+		Batching and threads. With neither flag this is the original one-sample-at-a-time SGD, so
+		existing commands keep their exact trajectory. Asking for threads on its own picks a batch
+		of 8 samples per thread, and asking for a batch on its own spreads it over the hardware
+		threads. Both numbers are printed, because a run can be repeated for a given thread count
+		but different thread counts can differ in the last bits.
+	*/
+	const size_t samples = data.inputs.size();
+	unsigned int thread_count = 1;
+	if (settings.threads != 0)
+	{
+		thread_count = settings.threads;
+	}
+	else if (settings.batch > 1)
+	{
+		thread_count = std::max(1u, std::thread::hardware_concurrency());
+	}
+
+	size_t batch_size = 1;
+	if (settings.batch != 0)
+	{
+		batch_size = settings.batch;
+	}
+	else if (thread_count > 1)
+	{
+		batch_size = static_cast<size_t>(thread_count) * 8;
+	}
+	batch_size = std::max<size_t>(1, std::min(batch_size, samples));
+	if (batch_size <= 1)
+	{
+		thread_count = 1; // one sample at a time cannot be spread out
+	}
+
+	println("training " + describe_layers(layer_sizes) + " on " + std::to_string(samples) + " samples for " + std::to_string(epochs) + " epochs");
 	println("learning rate " + std::to_string(learning_rate) + ", output activation " + neutron::helper::activation_name(output_activation) + ", seed " + std::to_string(seed));
+	println("batch size " + std::to_string(batch_size) + ", " + std::to_string(thread_count) + (thread_count == 1 ? " thread" : " threads"));
 	println("starting mean loss " + std::to_string(dataset_loss(neural_network, data)));
 	println("");
 
@@ -185,26 +233,48 @@ bool train(const std::vector<char *> &arguments, const train_settings &settings)
 	float last_loss = 0.0f;
 	uint32_t epoch = 1;
 	neutron::network::train_workspace workspace;
+	std::unique_ptr<neutron::parallel::trainer> trainer;
+	if (batch_size > 1)
+	{
+		trainer = std::make_unique<neutron::parallel::trainer>(neural_network, thread_count);
+	}
 
 	for (; epoch <= epochs && !diverged; epoch++)
 	{
 		double total = 0.0;
-		for (size_t s = 0; s < data.inputs.size(); s++)
+		if (batch_size <= 1)
 		{
-			float sample_loss = neural_network.train_step(data.inputs[s], data.targets[s], learning_rate, workspace);
-			if (sample_loss < 0.0f || !std::isfinite(sample_loss))
+			for (size_t s = 0; s < samples; s++)
 			{
-				diverged = true;
-				break;
+				float sample_loss = neural_network.train_step(data.inputs[s], data.targets[s], learning_rate, workspace);
+				if (sample_loss < 0.0f || !std::isfinite(sample_loss))
+				{
+					diverged = true;
+					break;
+				}
+				total += sample_loss;
 			}
-			total += sample_loss;
+		}
+		else
+		{
+			for (size_t first = 0; first < samples && !diverged; first += batch_size)
+			{
+				const size_t count = std::min(batch_size, samples - first);
+				float batch_loss = trainer->train_batch(data.inputs, data.targets, first, count, learning_rate);
+				if (batch_loss < 0.0f || !std::isfinite(batch_loss))
+				{
+					diverged = true;
+					break;
+				}
+				total += static_cast<double>(batch_loss) * static_cast<double>(count);
+			}
 		}
 		if (diverged)
 		{
 			break;
 		}
 
-		last_loss = static_cast<float>(total / static_cast<double>(data.inputs.size()));
+		last_loss = static_cast<float>(total / static_cast<double>(samples));
 		if (epoch % progress_every == 0 || epoch == epochs)
 		{
 			println("epoch " + std::to_string(epoch) + "/" + std::to_string(epochs) + "  mean loss " + std::to_string(last_loss));
@@ -238,6 +308,76 @@ bool train(const std::vector<char *> &arguments, const train_settings &settings)
 
 	println("");
 	println("saved \"" + std::string(arguments[1]) + "\" after " + std::to_string(epochs) + " epochs with mean loss " + std::to_string(last_loss) + " (seed " + std::to_string(seed) + ")");
+	return true;
+}
+
+// Exports a trained .neu network as a C header of flash tables for neutron_mcu.hpp
+bool run_export(const std::vector<char *> &arguments, const export_settings &options, const std::string &name, const std::string &description)
+{
+	neutron::network net = neutron::network::read_network(arguments[0]);
+	if (net.layers.empty())
+	{
+		std::cerr << "export: \"" << arguments[0] << "\" is not a readable network\n";
+		return false;
+	}
+	const size_t input_size = net.layers.front().input_size;
+	const size_t output_size = net.layers.back().output_size;
+
+	neutron::data::dataset calibration;
+	if (!neutron::data::read_csv(options.calibration.c_str(), input_size, output_size, calibration))
+	{
+		return false;
+	}
+	std::vector<std::vector<float>> vectors;
+	if (!options.vectors.empty())
+	{
+		neutron::data::dataset samples;
+		if (!neutron::data::read_csv(options.vectors.c_str(), input_size, output_size, samples))
+		{
+			return false;
+		}
+		vectors = samples.inputs;
+	}
+
+	neutron::codegen::header_options header;
+	header.weight_bits = static_cast<int>(options.weight_bits);
+	header.file_name = arguments[1];
+	header.name = name;
+	header.description = description;
+	std::string text;
+	std::string error;
+	neutron::codegen::header_stats stats;
+	if (!neutron::codegen::make_header(net, calibration.inputs, vectors, header, text, error, &stats))
+	{
+		std::cerr << "export: " << error << "\n";
+		return false;
+	}
+
+	std::ofstream out(arguments[1], std::ios::binary | std::ios::trunc);
+	out << text;
+	out.close();
+	if (!out)
+	{
+		std::cerr << "export: failed to write \"" << arguments[1] << "\"\n";
+		return false;
+	}
+
+	std::vector<uint32_t> sizes;
+	sizes.push_back(static_cast<uint32_t>(input_size));
+	for (const neutron::network::layer &current : net.layers)
+	{
+		sizes.push_back(current.output_size);
+	}
+	println("exported " + describe_layers(sizes) + " as int" + std::to_string(options.weight_bits) + ", calibrated on " + std::to_string(calibration.inputs.size()) + " samples, with " +
+			std::to_string(vectors.size()) + " golden vectors");
+	println("tables: " + std::to_string(stats.table_bytes) + " bytes of flash" +
+			(stats.vector_bytes > 0 ? " plus " + std::to_string(stats.vector_bytes) + " bytes of golden vectors" : std::string()) +
+			"; scratch: " + std::to_string(stats.scratch_bytes) + " bytes of RAM");
+	if (!vectors.empty())
+	{
+		println("worst output error against the float network on the golden vectors: " + std::to_string(stats.worst_output_error));
+	}
+	println("wrote \"" + std::string(arguments[1]) + "\"");
 	return true;
 }
 
@@ -282,6 +422,20 @@ void help()
 	println("        -ecc <strength>        reed-solomon parity bytes per codeword, even, 2 to 254 (default 0 = off)");
 	println("        -name <text>           store a name in the model file");
 	println("        -desc <text>           store a description in the model file");
+	println("        -batch <count>         samples per weight update (default 1, one update per sample)");
+	println("        -threads <count>       threads for batched training (default: one per hardware thread with -batch)");
+	println("                               -threads on its own uses a batch of 8 samples per thread");
+	println("");
+	println("    export \"model.neu\" \"model.h\" -calibrate \"data.csv\"");
+	println("        Writes an integer copy of a model as a C header of flash tables for neutron_mcu.hpp");
+	println("        Include neutron_mcu.hpp first, then the header, and call neutron_model_layers()");
+	println("        -calibrate <file>      CSV of samples used to pick the activation scales (required)");
+	println("        -bits <4|8|16>         integer width of the exported model (default 8)");
+	println("        -vectors <file>        CSV of samples stored as golden vectors for a device parity check,");
+	println("                               also used to report the quantised model's worst output error");
+	println("        -name <text>           header comment (default: the model file's own name)");
+	println("        -desc <text>           header comment (default: the model file's own description)");
+	println("        \033[1mex:\033[0m neutroncli export \"xor.neu\" \"xor_model.h\" -calibrate \"xor.csv\" -bits 8 -vectors \"xor.csv\"");
 	println("");
 	println("    verify \"file-name\"");
 	println("        Checks the header, the directory and every tensor against their checksums");
@@ -315,6 +469,7 @@ int main(int argc, char **argv)
 	force = false;
 	bool bad_flags = false;
 	train_settings settings;
+	export_settings export_options;
 	for (size_t i = 1; i < static_cast<size_t>(argc); i++)
 	{
 		if (argv[i][0] != '-')
@@ -345,7 +500,8 @@ int main(int argc, char **argv)
 				force = true;
 			}
 			else if (flag == "-epochs" || flag == "-lr" || flag == "-seed" || flag == "-output" ||
-					 flag == "-dtype" || flag == "-bias-dtype" || flag == "-ecc" || flag == "-name" || flag == "-desc")
+					 flag == "-dtype" || flag == "-bias-dtype" || flag == "-ecc" || flag == "-name" || flag == "-desc" ||
+					 flag == "-batch" || flag == "-threads" || flag == "-calibrate" || flag == "-vectors" || flag == "-bits")
 			{
 				if (i + 1 >= static_cast<size_t>(argc))
 				{
@@ -421,6 +577,43 @@ int main(int argc, char **argv)
 					else
 					{
 						settings.save.ecc_strength = static_cast<uint8_t>(strength);
+					}
+				}
+				else if (flag == "-batch")
+				{
+					if (!convert_to_uint32_t(value, settings.batch) || settings.batch == 0)
+					{
+						std::cerr << "\"" << value << "\" is not a valid batch size.\n";
+						bad_flags = true;
+					}
+				}
+				else if (flag == "-threads")
+				{
+					if (!convert_to_uint32_t(value, settings.threads) || settings.threads == 0 || settings.threads > 1024)
+					{
+						std::cerr << "\"" << value << "\" is not a valid thread count.\n";
+						bad_flags = true;
+					}
+				}
+				else if (flag == "-calibrate")
+				{
+					export_options.calibration = value;
+				}
+				else if (flag == "-vectors")
+				{
+					export_options.vectors = value;
+				}
+				else if (flag == "-bits")
+				{
+					uint32_t bits = 0;
+					if (!convert_to_uint32_t(value, bits) || (bits != 4 && bits != 8 && bits != 16))
+					{
+						std::cerr << "\"" << value << "\" is not a valid export width, use 4, 8 or 16.\n";
+						bad_flags = true;
+					}
+					else
+					{
+						export_options.weight_bits = bits;
 					}
 				}
 				else if (flag == "-name")
@@ -504,6 +697,27 @@ int main(int argc, char **argv)
 			train_settings resolved = settings;
 			resolved.seed = settings.seeded ? settings.seed : static_cast<unsigned int>(std::random_device{}());
 			exit_code = train(arguments, resolved) ? 0 : 1;
+		}
+	}
+	else if (cmd == "export")
+	{
+		if (arguments.size() < 2)
+		{
+			std::cerr << "export: needs \"model.neu\" and \"output.h\"\n";
+			exit_code = 1;
+		}
+		else if (export_options.calibration.empty())
+		{
+			std::cerr << "export: needs -calibrate \"samples.csv\" to pick the quantised model's scales\n";
+			exit_code = 1;
+		}
+		else
+		{
+			neutron::binary::model_info info;
+			neutron::binary::read_model_info(arguments[0], info);
+			const std::string name = settings.name.empty() ? info.name : settings.name;
+			const std::string description = settings.description.empty() ? info.description : settings.description;
+			exit_code = run_export(arguments, export_options, name, description) ? 0 : 1;
 		}
 	}
 	else if (cmd == "test")

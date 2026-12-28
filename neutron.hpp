@@ -3,10 +3,7 @@
 
 #include <cstdint>
 #include <vector>
-#include <fstream>
-#include <iostream>
 #include <cstdio>
-#include <filesystem>
 #include <random>
 #include <string_view>
 #include <cmath>
@@ -14,6 +11,27 @@
 #include <string>
 #include <cstring>
 #include <algorithm>
+#include <type_traits>
+
+/*
+	NEUTRON_NO_IO builds the library for a target without file or console I/O (a bare
+	microcontroller, say): no <iostream> or <fstream>, the error messages compile out, the unseeded
+	constructor goes away because it would need std::random_device, and the path based
+	save_network()/read_network() are replaced by the byte buffer versions save_bytes()/from_bytes().
+	Everything else is the same, including the int8 inference model.
+*/
+#ifndef NEUTRON_NO_IO
+#include <fstream>
+#include <iostream>
+#endif
+
+#ifdef NEUTRON_NO_IO
+#define NEUTRON_CERR neutron::detail::null_stream()
+#define NEUTRON_COUT neutron::detail::null_stream()
+#else
+#define NEUTRON_CERR std::cerr
+#define NEUTRON_COUT std::cout
+#endif
 
 // SIMD for the dot product in the forward pass, when the target has it. Everything SIMD is behind
 // these guards and the scalar fallback in helper::dot, so other targets still get plain C++.
@@ -27,6 +45,17 @@
 
 namespace neutron
 {
+#ifdef NEUTRON_NO_IO
+	namespace detail
+	{
+		// Swallows everything streamed into it, so the error paths compile without <iostream>
+		struct null_stream
+		{
+			template <typename T>
+			null_stream &operator<<(const T &) { return *this; }
+		};
+	}
+#endif
 
 	namespace helper
 	{
@@ -192,7 +221,7 @@ namespace neutron
 		{
 			if (start > values.size() || count > values.size() - start)
 			{
-				std::cerr << "helper: slice: range " << start << " + " << count << " is out of bounds for an array of " << values.size() << " elements\n";
+				NEUTRON_CERR << "helper: slice: range " << start << " + " << count << " is out of bounds for an array of " << values.size() << " elements\n";
 				return {};
 			}
 
@@ -208,7 +237,7 @@ namespace neutron
 				{
 					if (this->rows != b.rows || this->columns != b.columns)
 					{
-						std::cerr << "matrix: subtraction: matrices must have the same dimensions\n";
+						NEUTRON_CERR << "matrix: subtraction: matrices must have the same dimensions\n";
 						return matrix{};
 					}
 
@@ -229,7 +258,7 @@ namespace neutron
 			{
 				if (vector.size() != r * c)
 				{
-					std::cerr << "matrix: provided vector array does not match the size of the matrix\n";
+					NEUTRON_CERR << "matrix: provided vector array does not match the size of the matrix\n";
 					return;
 				}
 
@@ -258,7 +287,7 @@ namespace neutron
 				{
 					if (this->columns != b.rows)
 					{
-						std::cerr << "matrix: dot: matrices' inner dimensions do not match\n";
+						NEUTRON_CERR << "matrix: dot: matrices' inner dimensions do not match\n";
 						return matrix{};
 					}
 					matrix result(this->rows, b.columns);
@@ -281,7 +310,7 @@ namespace neutron
 				{
 					if (this->rows != b.rows || this->columns != b.columns)
 					{
-						std::cerr << "matrix: element: matrices must have identical dimensions\n";
+						NEUTRON_CERR << "matrix: element: matrices must have identical dimensions\n";
 						return matrix{};
 					}
 					matrix result(rows, columns);
@@ -1784,17 +1813,18 @@ namespace neutron
 		// ---------- writing ----------
 
 		// Writes a complete v3 image. Two passes: sizes are worked out first, then the bytes are laid down.
-		inline bool write_image(const char *location, const std::vector<tensor_view> &tensors, const std::vector<uint8_t> &metadata, const save_options &options)
+		// Builds the whole v3 .neu image in memory: the same bytes write_image() puts in a file
+		inline bool build_image(std::vector<uint8_t> &image, const std::vector<tensor_view> &tensors, const std::vector<uint8_t> &metadata, const save_options &options)
 		{
 			const uint64_t alignment = options.alignment == 0 ? 1 : options.alignment;
 			if ((alignment & (alignment - 1)) != 0)
 			{
-				std::cerr << "write_image: alignment must be a power of two\n";
+				NEUTRON_CERR << "build_image: alignment must be a power of two\n";
 				return false;
 			}
 			if (options.ecc_strength != 0 && (options.ecc_strength < 2 || options.ecc_strength > 254 || (options.ecc_strength & 1) != 0))
 			{
-				std::cerr << "write_image: ecc strength must be an even number between 2 and 254\n";
+				NEUTRON_CERR << "build_image: ecc strength must be an even number between 2 and 254\n";
 				return false;
 			}
 
@@ -1833,11 +1863,11 @@ namespace neutron
 			const uint64_t file_size = data_end + parity_size;
 			if (file_size > static_cast<uint64_t>(SIZE_MAX) || entries.size() > UINT32_MAX)
 			{
-				std::cerr << "write_image: model is too large for this platform\n";
+				NEUTRON_CERR << "build_image: model is too large for this platform\n";
 				return false;
 			}
 
-			std::vector<uint8_t> image(static_cast<size_t>(file_size), 0);
+			image.assign(static_cast<size_t>(file_size), 0);
 
 			// Tensor payloads, encoded straight into the image so they are only written once, and their
 			// checksums. The image starts zeroed, so the padding up to the block size is already in place.
@@ -1897,27 +1927,40 @@ namespace neutron
 				std::vector<uint8_t> parity;
 				if (!ecc_parity(image.data(), ecc_offset, options.ecc_strength, parity) || parity.size() != static_cast<size_t>(parity_size))
 				{
-					std::cerr << "write_image: failed to compute the error correction parity\n";
+					NEUTRON_CERR << "build_image: failed to compute the error correction parity\n";
 					return false;
 				}
 				std::memcpy(image.data() + ecc_offset, parity.data(), parity.size());
 			}
 
+			return true;
+		}
+#ifndef NEUTRON_NO_IO
+		// Writes the image build_image() makes to a file
+		inline bool write_image(const char *location, const std::vector<tensor_view> &tensors, const std::vector<uint8_t> &metadata, const save_options &options)
+		{
+			std::vector<uint8_t> image;
+			if (!build_image(image, tensors, metadata, options))
+			{
+				return false;
+			}
 			std::ofstream file(location, std::ios::binary | std::ios::trunc);
 			if (!file.is_open())
 			{
-				std::cerr << "write_image: failed to open \"" << location << "\"\n";
+				NEUTRON_CERR << "write_image: failed to open \"" << location << "\"\n";
 				return false;
 			}
 			file.write(reinterpret_cast<const char *>(image.data()), static_cast<std::streamsize>(image.size()));
 			if (!file)
 			{
-				std::cerr << "write_image: failed to write \"" << location << "\"\n";
+				NEUTRON_CERR << "write_image: failed to write \"" << location << "\"\n";
 				return false;
 			}
 			return true;
 		}
+#endif
 		// The same, from tensors held by value
+#ifndef NEUTRON_NO_IO
 		inline bool write_image(const char *location, const std::vector<tensor_data> &tensors, const std::vector<uint8_t> &metadata, const save_options &options)
 		{
 			std::vector<tensor_view> views(tensors.size());
@@ -1931,6 +1974,7 @@ namespace neutron
 			}
 			return write_image(location, views, metadata, options);
 		}
+#endif
 		// ---------- network metadata ----------
 
 		// Builds the metadata blob of a network: the architecture records, then any tier one info
@@ -2102,6 +2146,7 @@ namespace neutron
 				return true;
 			}
 
+#ifndef NEUTRON_NO_IO
 			bool load(const char *location)
 			{
 				std::ifstream file(location, std::ios::binary | std::ios::ate);
@@ -2123,6 +2168,7 @@ namespace neutron
 				}
 				return parse(storage.data(), storage.size());
 			}
+#endif
 
 			const uint8_t *metadata() const
 			{
@@ -2220,6 +2266,7 @@ namespace neutron
 				return repair_bytes(out, corrected);
 			}
 		};
+#ifndef NEUTRON_NO_IO
 		// Reads the tier one metadata of a v3 file. Returns false when the file is not a readable v3 image.
 		inline bool read_model_info(const char *location, model_info &out)
 		{
@@ -2267,6 +2314,7 @@ namespace neutron
 
 			return true;
 		}
+#endif
 	}
 
 	class network
@@ -2296,15 +2344,17 @@ namespace neutron
 			std::vector<layer> layers;
 
 			network() = default;
+#ifndef NEUTRON_NO_IO
 			// Creates an initialized, untrained neural network with the amount of layers being the amount of items in an array, and each item's value being the amount of neurons in that layer and the first layer being excluded as the input size. Initialized from a random seed.
 			network(std::vector<uint32_t> layer_sizes) : network(layer_sizes, std::random_device{}()) {}
+#endif
 			// Same as above, but initialized from a known seed so the starting weights are reproducible.
 			network(std::vector<uint32_t> layer_sizes, unsigned int seed)
 			{
 				size_t length = layer_sizes.size();
 				if (length < 2)
 				{
-					std::cerr << "create_network: provided network is too small\n";
+					NEUTRON_CERR << "create_network: provided network is too small\n";
 					if (length == 0)
 					{
 						return; // Nothing to name an input size after
@@ -2319,7 +2369,7 @@ namespace neutron
 				{
 					if (layer_sizes[i] == 0)
 					{
-						std::cerr << "create_network: layer " << (i - 1) << " has zero neurons\n";
+						NEUTRON_CERR << "create_network: layer " << (i - 1) << " has zero neurons\n";
 					}
 					size_t i_minus_one = i - 1;
 					neutron::network::layer hidden_layer;
@@ -2338,6 +2388,24 @@ namespace neutron
 
 				layers = new_layers;
 			}
+			// Saves the network into a v3 .neu image in memory: the same bytes save_network() writes
+			// to a file. Handy on a microcontroller, where the image goes into flash or out of a port.
+			bool save_bytes(std::vector<uint8_t> &out, const neutron::binary::save_options &options = neutron::binary::save_options{}) const
+			{
+				std::vector<neutron::binary::tensor_view> tensors;
+				std::vector<uint8_t> metadata;
+				if (!gather_save(tensors, metadata, options))
+				{
+					return false;
+				}
+				if (!neutron::binary::build_image(out, tensors, metadata, options))
+				{
+					NEUTRON_CERR << "save_bytes: failed to build the image\n";
+					return false;
+				}
+				return true;
+			}
+#ifndef NEUTRON_NO_IO
 			// Saves the network to a v3 .neu file. Will overwrite without confirmation.
 			void save_network(const char *location)
 			{
@@ -2347,134 +2415,44 @@ namespace neutron
 			// Saves the network with the given encoding options and tier one metadata
 			void save_network(const char *location, const neutron::binary::save_options &options)
 			{
-				if (layers.empty())
-				{
-					std::cerr << "save_network: provided network is too small\n";
-					return;
-				}
-				if (layers.size() > UINT16_MAX)
-				{
-					std::cerr << "save_network: too many layers for the file format\n";
-					return;
-				}
-
 				std::vector<neutron::binary::tensor_view> tensors;
-				std::vector<neutron::binary::layer_info> description;
-				tensors.reserve(layers.size() * 2);
-				description.reserve(layers.size());
-
-				for (size_t i = 0; i < layers.size(); i++)
+				std::vector<uint8_t> metadata;
+				if (!gather_save(tensors, metadata, options))
 				{
-					if (layers[i].weights.size() != static_cast<size_t>(layers[i].input_size) * layers[i].output_size || layers[i].biases.size() != layers[i].output_size)
-					{
-						std::cerr << "save_network: layer " << i << "'s weights or biases do not match its dimensions\n";
-						return;
-					}
-
-					// Views of the layer's own vectors, so saving does not copy every weight first
-					neutron::binary::tensor_view weights;
-					weights.layer = static_cast<uint16_t>(i);
-					weights.role = static_cast<uint8_t>(neutron::binary::role::weights);
-					weights.type = options.weights_dtype;
-					weights.values = layers[i].weights.data();
-					weights.elements = layers[i].weights.size();
-					tensors.push_back(weights);
-
-					neutron::binary::tensor_view biases;
-					biases.layer = static_cast<uint16_t>(i);
-					biases.role = static_cast<uint8_t>(neutron::binary::role::biases);
-					biases.type = options.biases_dtype;
-					biases.values = layers[i].biases.data();
-					biases.elements = layers[i].biases.size();
-					tensors.push_back(biases);
-
-					neutron::binary::layer_info info;
-					info.input_size = layers[i].input_size;
-					info.output_size = layers[i].output_size;
-					info.activation = static_cast<uint32_t>(layers[i].activation);
-					description.push_back(info);
+					return;
 				}
-
-				const std::vector<uint8_t> metadata = neutron::binary::build_metadata(layers[0].input_size, description, options.info);
 				if (!neutron::binary::write_image(location, tensors, metadata, options))
 				{
-					std::cerr << "save_network: failed to write \"" << location << "\"\n";
+					NEUTRON_CERR << "save_network: failed to write \"" << location << "\"\n";
 				}
 			}
+#endif
 
+			// Reads a network from a v3 .neu image already in memory (for example one stored in
+			// flash), the counterpart of save_bytes().
+			static network from_bytes(const uint8_t *bytes, size_t length)
+			{
+				neutron::binary::image view;
+				if (!view.parse(bytes, length))
+				{
+					NEUTRON_CERR << "from_bytes: the data is not a readable v3 neutron image\n";
+					return neutron::network{};
+				}
+				return from_image(view);
+			}
+#ifndef NEUTRON_NO_IO
 			// Reads a v3 .neu file at a given location and returns it in the `neutron::network` struct.
 			static network read_network(const char *location)
 			{
 				neutron::binary::image view;
 				if (!view.load(location))
 				{
-					std::cerr << "read_network: \"" << location << "\" is not a valid v3 neutron file\n";
+					NEUTRON_CERR << "read_network: \"" << location << "\" is not a valid v3 neutron file\n";
 					return neutron::network{};
 				}
-				if (!view.verify_directory())
-				{
-					std::cerr << "read_network: the map of \"" << location << "\" failed its checksum\n";
-					return neutron::network{};
-				}
-
-				uint32_t input_size = 0;
-				std::vector<neutron::binary::layer_info> description;
-				if (!neutron::binary::read_architecture(view.metadata(), view.head.meta_size, input_size, description))
-				{
-					std::cerr << "read_network: \"" << location << "\" has no readable architecture metadata\n";
-					return neutron::network{};
-				}
-				if (description.empty())
-				{
-					std::cerr << "read_network: \"" << location << "\" holds no layers\n";
-					return neutron::network{};
-				}
-				if (description[0].input_size != input_size)
-				{
-					std::cerr << "read_network: \"" << location << "\" has an input size that does not match its first layer\n";
-					return neutron::network{};
-				}
-
-				neutron::network new_network;
-				new_network.layers.resize(description.size());
-
-				for (size_t i = 0; i < description.size(); i++)
-				{
-					network::layer &layer = new_network.layers[i];
-					layer.input_size = description[i].input_size;
-					layer.output_size = description[i].output_size;
-					if (description[i].activation > static_cast<uint32_t>(helper::activation_type::linear))
-					{
-						std::cerr << "read_network: layer " << i << " has an unknown activation code " << description[i].activation << ", using relu\n";
-						layer.activation = helper::activation_type::relu;
-					}
-					else
-					{
-						layer.activation = static_cast<helper::activation_type>(description[i].activation);
-					}
-
-					neutron::binary::tensor_entry weights;
-					neutron::binary::tensor_entry biases;
-					if (!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(neutron::binary::role::weights), weights) ||
-						!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(neutron::binary::role::biases), biases))
-					{
-						std::cerr << "read_network: layer " << i << " is missing a weights or biases tensor\n";
-						return neutron::network{};
-					}
-					if (weights.elements != static_cast<uint64_t>(layer.input_size) * layer.output_size || biases.elements != layer.output_size)
-					{
-						std::cerr << "read_network: layer " << i << "'s tensors do not match its dimensions\n";
-						return neutron::network{};
-					}
-					if (!view.tensor_to_floats(weights, layer.weights) || !view.tensor_to_floats(biases, layer.biases))
-					{
-						std::cerr << "read_network: layer " << i << " failed its checksum\n";
-						return neutron::network{};
-					}
-				}
-
-				return new_network;
+				return from_image(view);
 			}
+#endif
 
 			/*
 				Scratch space for a training loop. Pass one to train_step and after the first step the
@@ -2489,7 +2467,7 @@ namespace neutron
 			};
 
 			// Passes inputs through a neural network and returns the outputs.
-			output forward_pass(const std::vector<float> &inputs)
+			output forward_pass(const std::vector<float> &inputs) const
 			{
 				neutron::network::output result;
 				if (!forward_pass_into(inputs, result))
@@ -2500,7 +2478,7 @@ namespace neutron
 			}
 			// Same, but fills `result` and reuses whatever buffers it already has, so an inference loop
 			// can run without allocating. Returns false when the inputs do not fit the network.
-			bool forward_pass(const std::vector<float> &inputs, output &result)
+			bool forward_pass(const std::vector<float> &inputs, output &result) const
 			{
 				return forward_pass_into(inputs, result);
 			}
@@ -2510,7 +2488,7 @@ namespace neutron
 				neutron::network::backprop_gradients result;
 				std::vector<float> delta;
 				std::vector<float> next;
-				if (!backpropagation_into(output, target_output, result, delta, next))
+				if (!backpropagation_into<false>(output, target_output, result, delta, next))
 				{
 					return neutron::network::backprop_gradients{};
 				}
@@ -2521,7 +2499,7 @@ namespace neutron
 			{
 				if (gradients.weights.size() != layers.size() || gradients.biases.size() != layers.size())
 				{
-					std::cerr << "apply_gradients: the gradients do not have one entry per layer\n";
+					NEUTRON_CERR << "apply_gradients: the gradients do not have one entry per layer\n";
 					return;
 				}
 
@@ -2530,7 +2508,7 @@ namespace neutron
 				{
 					if (gradients.weights[i].size() != layers[i].weights.size() || gradients.biases[i].size() != layers[i].biases.size())
 					{
-						std::cerr << "apply_gradients: layer " << i << "'s gradients do not match its dimensions\n";
+						NEUTRON_CERR << "apply_gradients: layer " << i << "'s gradients do not match its dimensions\n";
 						return;
 					}
 				}
@@ -2567,13 +2545,13 @@ namespace neutron
 			{
 				if (!forward_pass_into(inputs, workspace.forward))
 				{
-					std::cerr << "train_step: the forward pass failed\n";
+					NEUTRON_CERR << "train_step: the forward pass failed\n";
 					return -1.0f;
 				}
 
-				if (!backpropagation_into(workspace.forward, target, workspace.gradients, workspace.delta, workspace.next))
+				if (!backpropagation_into<false>(workspace.forward, target, workspace.gradients, workspace.delta, workspace.next))
 				{
-					std::cerr << "train_step: the backpropagation failed\n";
+					NEUTRON_CERR << "train_step: the backpropagation failed\n";
 					return -1.0f;
 				}
 
@@ -2589,42 +2567,199 @@ namespace neutron
 				return loss;
 			}
 
-			// Prints out the contents of a neural network.
+			// Runs the forward pass and the backward pass for one sample and leaves the loss and the
+			// gradients in the workspace: nothing about the network changes, so separate threads can
+			// each use their own workspace on the same network. With `accumulate` the gradients are
+			// added to what the workspace already holds (zero it first), which is what mini-batches
+			// and the parallel trainer do. Returns the mean loss over the outputs, or -1.0f when the
+			// sample was refused.
+			float backpropagate(const std::vector<float> &inputs, const std::vector<float> &target, train_workspace &workspace, bool accumulate = false) const
+			{
+				if (!forward_pass_into(inputs, workspace.forward))
+				{
+					NEUTRON_CERR << "backpropagate: the forward pass failed\n";
+					return -1.0f;
+				}
+
+				const bool gradients_ok = accumulate
+					? backpropagation_into<true>(workspace.forward, target, workspace.gradients, workspace.delta, workspace.next)
+					: backpropagation_into<false>(workspace.forward, target, workspace.gradients, workspace.delta, workspace.next);
+				if (!gradients_ok)
+				{
+					NEUTRON_CERR << "backpropagate: the backpropagation failed\n";
+					return -1.0f;
+				}
+
+				float loss = 0.0f;
+				const std::vector<float> &outputs = workspace.forward.outputs;
+				for (size_t i = 0; i < target.size(); i++)
+				{
+					loss += helper::loss_function(outputs[i], target[i]);
+				}
+				loss /= static_cast<float>(target.size());
+				return loss;
+			}
+
+			// Prints out the contents of a neural network. Does nothing under NEUTRON_NO_IO.
 			void output_network()
 			{
-				std::cout << "layers: " << layers.size() << "\n\n";
+#ifndef NEUTRON_NO_IO
+				NEUTRON_COUT << "layers: " << layers.size() << "\n\n";
 				for (size_t i = 0; i < layers.size(); i++)
 				{
 					int digits = (i == 0) ? 1 : (int)std::log10((double)i) + 1;
-					std::cout << i;
+					NEUTRON_COUT << i;
 					for (int i = 0; i < 4 - digits; ++i)
-						std::cout << ' ';
+						NEUTRON_COUT << ' ';
 
-					std::cout << "weights:    ";
+					NEUTRON_COUT << "weights:    ";
 					for (size_t v = 0; v < layers[i].weights.size(); v++)
 					{
-						std::cout << layers[i].weights[v] << "  ";
+						NEUTRON_COUT << layers[i].weights[v] << "  ";
 					}
-					std::cout << "\n    biases:     ";
+					NEUTRON_COUT << "\n    biases:     ";
 					for (size_t v = 0; v < layers[i].biases.size(); v++)
 					{
-						std::cout << layers[i].biases[v] << "  ";
+						NEUTRON_COUT << layers[i].biases[v] << "  ";
 					}
-					std::cout << "\n\n";
+					NEUTRON_COUT << "\n\n";
 				}
+#endif
 			}
 		private:
-			// Fills `result` with the activations of a forward pass, reusing whatever buffers it already has
-			bool forward_pass_into(const std::vector<float> &inputs, output &result)
+			// Collects views of the layers and the architecture metadata for save_bytes() and save_network()
+			bool gather_save(std::vector<neutron::binary::tensor_view> &tensors, std::vector<uint8_t> &metadata, const neutron::binary::save_options &options) const
 			{
 				if (layers.empty())
 				{
-					std::cerr << "forward_pass: network has no layers\n";
+					NEUTRON_CERR << "save_network: provided network is too small\n";
+					return false;
+				}
+				if (layers.size() > UINT16_MAX)
+				{
+					NEUTRON_CERR << "save_network: too many layers for the file format\n";
+					return false;
+				}
+
+				std::vector<neutron::binary::layer_info> description;
+				tensors.clear();
+				tensors.reserve(layers.size() * 2);
+				description.reserve(layers.size());
+
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					if (layers[i].weights.size() != static_cast<size_t>(layers[i].input_size) * layers[i].output_size || layers[i].biases.size() != layers[i].output_size)
+					{
+						NEUTRON_CERR << "save_network: layer " << i << "'s weights or biases do not match its dimensions\n";
+						return false;
+					}
+
+					// Views of the layer's own vectors, so saving does not copy every weight first
+					neutron::binary::tensor_view weights;
+					weights.layer = static_cast<uint16_t>(i);
+					weights.role = static_cast<uint8_t>(neutron::binary::role::weights);
+					weights.type = options.weights_dtype;
+					weights.values = layers[i].weights.data();
+					weights.elements = layers[i].weights.size();
+					tensors.push_back(weights);
+
+					neutron::binary::tensor_view biases;
+					biases.layer = static_cast<uint16_t>(i);
+					biases.role = static_cast<uint8_t>(neutron::binary::role::biases);
+					biases.type = options.biases_dtype;
+					biases.values = layers[i].biases.data();
+					biases.elements = layers[i].biases.size();
+					tensors.push_back(biases);
+
+					neutron::binary::layer_info info;
+					info.input_size = layers[i].input_size;
+					info.output_size = layers[i].output_size;
+					info.activation = static_cast<uint32_t>(layers[i].activation);
+					description.push_back(info);
+				}
+
+				metadata = neutron::binary::build_metadata(layers[0].input_size, description, options.info);
+				return true;
+			}
+			// Builds a network from an image already parsed from bytes, shared by from_bytes() and
+			// read_network()
+			static network from_image(const neutron::binary::image &view)
+			{
+				if (!view.verify_directory())
+				{
+					NEUTRON_CERR << "read_network: the map failed its checksum\n";
+					return neutron::network{};
+				}
+
+				uint32_t input_size = 0;
+				std::vector<neutron::binary::layer_info> description;
+				if (!neutron::binary::read_architecture(view.metadata(), view.head.meta_size, input_size, description))
+				{
+					NEUTRON_CERR << "read_network: the image has no readable architecture metadata\n";
+					return neutron::network{};
+				}
+				if (description.empty())
+				{
+					NEUTRON_CERR << "read_network: the image holds no layers\n";
+					return neutron::network{};
+				}
+				if (description[0].input_size != input_size)
+				{
+					NEUTRON_CERR << "read_network: the image has an input size that does not match its first layer\n";
+					return neutron::network{};
+				}
+
+				neutron::network new_network;
+				new_network.layers.resize(description.size());
+
+				for (size_t i = 0; i < description.size(); i++)
+				{
+					network::layer &layer = new_network.layers[i];
+					layer.input_size = description[i].input_size;
+					layer.output_size = description[i].output_size;
+					if (description[i].activation > static_cast<uint32_t>(helper::activation_type::linear))
+					{
+						NEUTRON_CERR << "read_network: layer " << i << " has an unknown activation code " << description[i].activation << ", using relu\n";
+						layer.activation = helper::activation_type::relu;
+					}
+					else
+					{
+						layer.activation = static_cast<helper::activation_type>(description[i].activation);
+					}
+
+					neutron::binary::tensor_entry weights;
+					neutron::binary::tensor_entry biases;
+					if (!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(neutron::binary::role::weights), weights) ||
+						!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(neutron::binary::role::biases), biases))
+					{
+						NEUTRON_CERR << "read_network: layer " << i << " is missing a weights or biases tensor\n";
+						return neutron::network{};
+					}
+					if (weights.elements != static_cast<uint64_t>(layer.input_size) * layer.output_size || biases.elements != layer.output_size)
+					{
+						NEUTRON_CERR << "read_network: layer " << i << "'s tensors do not match its dimensions\n";
+						return neutron::network{};
+					}
+					if (!view.tensor_to_floats(weights, layer.weights) || !view.tensor_to_floats(biases, layer.biases))
+					{
+						NEUTRON_CERR << "read_network: layer " << i << " failed its checksum\n";
+						return neutron::network{};
+					}
+				}
+
+				return new_network;
+			}
+			// Fills `result` with the activations of a forward pass, reusing whatever buffers it already has
+			bool forward_pass_into(const std::vector<float> &inputs, output &result) const
+			{
+				if (layers.empty())
+				{
+					NEUTRON_CERR << "forward_pass: network has no layers\n";
 					return false;
 				}
 				if (inputs.size() != layers[0].input_size)
 				{
-					std::cerr << "forward_pass: inputs do not match that of the provided neural network\n";
+					NEUTRON_CERR << "forward_pass: inputs do not match that of the provided neural network\n";
 					return false;
 				}
 
@@ -2691,37 +2826,38 @@ namespace neutron
 				return true;
 			}
 			// Fills `result` with the gradients of a forward pass, reusing whatever buffers it already has
-			bool backpropagation_into(const neutron::network::output &output, const std::vector<float> &target_output, backprop_gradients &result, std::vector<float> &delta, std::vector<float> &next)
+			template <bool accumulate>
+			bool backpropagation_into(const neutron::network::output &output, const std::vector<float> &target_output, backprop_gradients &result, std::vector<float> &delta, std::vector<float> &next) const
 			{
 				// Basic checks
 				if (output.activations.empty())
 				{
-					std::cerr << "backpropagation: activations array is empty\n";
+					NEUTRON_CERR << "backpropagation: activations array is empty\n";
 					return false;
 				}
 				if (output.pre_activations.empty())
 				{
-					std::cerr << "backpropagation: pre-activations array is empty\n";
+					NEUTRON_CERR << "backpropagation: pre-activations array is empty\n";
 					return false;
 				}
 				if (layers.empty())
 				{
-					std::cerr << "backpropagation: network has no layers\n";
+					NEUTRON_CERR << "backpropagation: network has no layers\n";
 					return false;
 				}
 				if (target_output.size() != layers.back().output_size)
 				{
-					std::cerr << "backpropagation: target outputs do not match that of the provided neural network\n";
+					NEUTRON_CERR << "backpropagation: target outputs do not match that of the provided neural network\n";
 					return false;
 				}
 				if (output.outputs.size() != layers.back().output_size)
 				{
-					std::cerr << "backpropagation: outputs do not match that of the provided neural network\n";
+					NEUTRON_CERR << "backpropagation: outputs do not match that of the provided neural network\n";
 					return false;
 				}
 				if (output.inputs.size() != layers[0].input_size)
 				{
-					std::cerr << "backpropagation: inputs do not match that of the provided neural network\n";
+					NEUTRON_CERR << "backpropagation: inputs do not match that of the provided neural network\n";
 					return false;
 				}
 				// Count neurons to check if they match the amount of activations and pre-activations,
@@ -2731,29 +2867,29 @@ namespace neutron
 				{
 					if (layers[i].weights.size() != static_cast<size_t>(layers[i].input_size) * layers[i].output_size)
 					{
-						std::cerr << "backpropagation: layer " << i << "'s weights do not match its dimensions\n";
+						NEUTRON_CERR << "backpropagation: layer " << i << "'s weights do not match its dimensions\n";
 						return false;
 					}
 					if (layers[i].biases.size() != layers[i].output_size)
 					{
-						std::cerr << "backpropagation: layer " << i << "'s biases do not match its dimensions\n";
+						NEUTRON_CERR << "backpropagation: layer " << i << "'s biases do not match its dimensions\n";
 						return false;
 					}
 					if (i > 0 && layers[i].input_size != layers[i - 1].output_size)
 					{
-						std::cerr << "backpropagation: layer " << i << "'s input size does not match the previous layer\n";
+						NEUTRON_CERR << "backpropagation: layer " << i << "'s input size does not match the previous layer\n";
 						return false;
 					}
 					neurons += layers[i].output_size;
 				}
 				if (output.activations.size() != neurons)
 				{
-					std::cerr << "backpropagation: activations array does not match the provided network\n";
+					NEUTRON_CERR << "backpropagation: activations array does not match the provided network\n";
 					return false;
 				}
 				if (output.pre_activations.size() != neurons)
 				{
-					std::cerr << "backpropagation: pre-activations array does not match the provided network\n";
+					NEUTRON_CERR << "backpropagation: pre-activations array does not match the provided network\n";
 					return false;
 				}
 				result.weights.resize(layers.size());
@@ -2827,12 +2963,29 @@ namespace neutron
 					for (size_t j = 0; j < out_size; j++)
 					{
 						const float error = delta[j];
-						bias_gradient[j] = error;
+						if constexpr (accumulate)
+						{
+							bias_gradient[j] += error;
+						}
+						else
+						{
+							bias_gradient[j] = error;
+						}
 
 						float *gradient_row = weight_gradient + j * in_size;
-						for (size_t k = 0; k < in_size; k++)
+						if constexpr (accumulate)
 						{
-							gradient_row[k] = error * previous_activations[k];
+							for (size_t k = 0; k < in_size; k++)
+							{
+								gradient_row[k] += error * previous_activations[k];
+							}
+						}
+						else
+						{
+							for (size_t k = 0; k < in_size; k++)
+							{
+								gradient_row[k] = error * previous_activations[k];
+							}
 						}
 					}
 
@@ -2885,6 +3038,801 @@ namespace neutron
 				return true;
 			}
 	};
+
+	/*
+		A fixed-point copy of a network that runs on integer arithmetic only: integer weights and
+		activations, a wide integer accumulator, and one fixed-point requantisation per layer. This
+		is what runs fast on a microcontroller with no FPU, where a float multiply is a few dozen
+		cycles and a 8 bit integer multiply is two.
+
+		`WeightBits` picks the width. 4 packs two weights per byte (coarsest, half the memory of 8),
+		8 is the sweet spot on an AVR, and 16 is the most accurate at twice the memory and a 64 bit
+		accumulator. Weight and activation codes are symmetric around zero (+/-(2^(bits-1) - 1), no
+		zero point), which keeps the inner loop to one multiply and one add per weight at the cost
+		of about a bit of precision. Build it from a trained float network with build(), which
+		measures the activations on a few sample inputs to pick the per-layer activation scales.
+		Each output neuron's row of weights is scaled on its own, so a row with small weights keeps
+		its full code range instead of losing bits to a larger neighbour (the big win for 4 bit
+		weights); the cost is one multiplier and two shift counts per neuron, which forward()
+		reads alongside that neuron's bias. forward() allocates nothing and touches no floats;
+		forward_pass() is the float in, float out convenience wrapper for desktop use and tests.
+	*/
+	template <int WeightBits>
+	class quantised_model
+	{
+		static_assert(WeightBits == 4 || WeightBits == 8 || WeightBits == 16, "quantised_model takes 4, 8 or 16 weight bits");
+
+		public:
+			// Activations are int8 for 4 and 8 bit weights, int16 for 16 bit ones
+			using code_type = std::conditional_t<WeightBits == 16, int16_t, int8_t>;
+			// Weights are one per element, except 4 bit ones which are packed two per byte
+			using weight_type = std::conditional_t<WeightBits == 4, uint8_t, code_type>;
+			using accumulator_type = std::conditional_t<WeightBits == 16, int64_t, int32_t>;
+			using bias_type = accumulator_type;
+			// The requantisation multiplier: the 32 bit accumulator path keeps it under 65536, so the
+			// 4 and 8 bit models store it in two bytes per neuron, which matters on an 8 bit MCU
+			using multiplier_type = std::conditional_t<WeightBits == 16, int64_t, uint16_t>;
+
+			// The largest code a weight and an activation can hold (the code a peak maps to)
+			static constexpr int weight_max = static_cast<int>((1ul << (WeightBits - 1)) - 1);
+			static constexpr int activation_max = WeightBits == 16 ? 32767 : 127;
+
+			struct layer
+			{
+				uint32_t input_size = 0;
+				uint32_t output_size = 0;
+				helper::activation_type activation = helper::activation_type::relu;
+				std::vector<weight_type> weights;           // neuron-major [output][input]; 4 bit ones pack the even input in the low nibble
+				std::vector<bias_type> biases;              // one per neuron, already in accumulator units
+				std::vector<multiplier_type> multipliers;   // one per neuron: the row is requantised with its own scale
+				std::vector<uint8_t> pre_shifts;            // one per neuron: the accumulator is rounded and shifted right by this
+				std::vector<uint8_t> post_shifts;           // one per neuron: then rounded and shifted right by this
+				float input_scale = 0.0f;
+				float output_scale = 0.0f;
+			};
+
+			// Builds the quantised copy of `net`. `samples` are input vectors used to measure how
+			// large each layer's activations get, and at least one is needed. Returns false when
+			// the network or a sample is unusable.
+			bool build(const neutron::network &net, const std::vector<std::vector<float>> &samples)
+			{
+				layers.clear();
+				widest = 0;
+				first_scale = 0.0f;
+				if (net.layers.empty())
+				{
+					NEUTRON_CERR << "quantised_model: the network has no layers\n";
+					return false;
+				}
+				if (samples.empty())
+				{
+					NEUTRON_CERR << "quantised_model: needs at least one sample to calibrate the scales\n";
+					return false;
+				}
+				const size_t input_count = net.layers.front().input_size;
+				for (const std::vector<float> &sample : samples)
+				{
+					if (sample.size() != input_count)
+					{
+						NEUTRON_CERR << "quantised_model: a sample does not match the network's input size\n";
+						return false;
+					}
+				}
+				for (const neutron::network::layer &current : net.layers)
+				{
+					if (current.weights.size() != static_cast<size_t>(current.input_size) * current.output_size || current.biases.size() != current.output_size)
+					{
+						NEUTRON_CERR << "quantised_model: a layer's weights or biases do not match its dimensions\n";
+						return false;
+					}
+					if (current.output_size > widest)
+					{
+						widest = current.output_size;
+					}
+				}
+
+				// Calibrate: run the float network over the samples and keep the largest absolute
+				// input and activation each layer produces
+				float input_peak = 0.0f;
+				for (const std::vector<float> &sample : samples)
+				{
+					for (const float value : sample)
+					{
+						const float size = value < 0.0f ? -value : value;
+						if (size > input_peak)
+						{
+							input_peak = size;
+						}
+					}
+				}
+				std::vector<std::vector<float>> activation_peaks(net.layers.size());
+				for (size_t i = 0; i < net.layers.size(); i++)
+				{
+					activation_peaks[i].assign(net.layers[i].output_size, 0.0f);
+				}
+				for (const std::vector<float> &sample : samples)
+				{
+					neutron::network::output result = net.forward_pass(sample);
+					if (result.activations.empty())
+					{
+						NEUTRON_CERR << "quantised_model: the network refused a calibration sample\n";
+						return false;
+					}
+					size_t offset = 0;
+					for (size_t i = 0; i < net.layers.size(); i++)
+					{
+						for (size_t j = 0; j < net.layers[i].output_size; j++)
+						{
+							float value = result.activations[offset + j];
+							if (value < 0.0f)
+							{
+								value = -value;
+							}
+							if (value > activation_peaks[i][j])
+							{
+								activation_peaks[i][j] = value;
+							}
+						}
+						offset += net.layers[i].output_size;
+					}
+				}
+
+				// One activation scale per tensor: the peak maps to the largest code. Each output
+				// neuron's row of weights gets its own scale, so a small row keeps its code range.
+				const float activation_step = static_cast<float>(activation_max);
+				first_scale = input_peak > 0.0f ? input_peak / activation_step : 1.0f / activation_step;
+				layers.resize(net.layers.size());
+				for (size_t i = 0; i < net.layers.size(); i++)
+				{
+					const neutron::network::layer &source = net.layers[i];
+					layer &target = layers[i];
+					target.input_size = source.input_size;
+					target.output_size = source.output_size;
+					target.activation = source.activation;
+					target.input_scale = i == 0 ? first_scale : layers[i - 1].output_scale;
+
+					float output_peak = 0.0f;
+					for (const float value : activation_peaks[i])
+					{
+						if (value > output_peak)
+						{
+							output_peak = value;
+						}
+					}
+					target.output_scale = output_peak > 0.0f ? output_peak / activation_step : target.input_scale;
+
+					const size_t rows = source.output_size;
+					const size_t columns = source.input_size;
+					const float weight_step = static_cast<float>(weight_max);
+					target.biases.resize(rows);
+					target.multipliers.resize(rows);
+					target.pre_shifts.resize(rows);
+					target.post_shifts.resize(rows);
+					// Two codes per byte, the even input in the low nibble, rows padded to whole bytes
+					const size_t row_bytes = (columns + 1) / 2;
+					target.weights.assign(WeightBits == 4 ? row_bytes * rows : rows * columns, weight_type(0));
+
+					for (size_t j = 0; j < rows; j++)
+					{
+						// Weights, symmetric around zero, with this row's peak mapped to the largest code
+						const float *row_weights = source.weights.data() + j * columns;
+						float weight_peak = 0.0f;
+						for (size_t k = 0; k < columns; k++)
+						{
+							const float value = row_weights[k];
+							const float size = value < 0.0f ? -value : value;
+							if (size > weight_peak)
+							{
+								weight_peak = size;
+							}
+						}
+						const float weight_scale = weight_peak > 0.0f ? weight_peak / weight_step : 1.0f;
+						if constexpr (WeightBits == 4)
+						{
+							for (size_t k = 0; k < columns; k++)
+							{
+								const int code = clamp_code(std::lround(static_cast<double>(row_weights[k]) / static_cast<double>(weight_scale)), weight_max);
+								if ((k & 1) == 0)
+								{
+									target.weights[j * row_bytes + k / 2] |= static_cast<uint8_t>(code & 0x0F);
+								}
+								else
+								{
+									target.weights[j * row_bytes + k / 2] |= static_cast<uint8_t>((code & 0x0F) << 4);
+								}
+							}
+						}
+						else
+						{
+							for (size_t k = 0; k < columns; k++)
+							{
+								target.weights[j * columns + k] = static_cast<weight_type>(clamp_code(std::lround(static_cast<double>(row_weights[k]) / static_cast<double>(weight_scale)), weight_max));
+							}
+						}
+
+						// Biases in accumulator units: one accumulator step is this row's weight_scale * input_scale
+						const double bias_step = static_cast<double>(weight_scale) * static_cast<double>(target.input_scale);
+						const double bias_limit = WeightBits == 16 ? 1099511627776.0 : 1073741823.0;
+						double quantised = bias_step > 0.0 ? static_cast<double>(source.biases[j]) / bias_step : 0.0;
+						if (quantised > bias_limit)
+						{
+							quantised = bias_limit;
+						}
+						if (quantised < -bias_limit)
+						{
+							quantised = -bias_limit;
+						}
+						const bias_type code = static_cast<bias_type>(quantised >= 0.0 ? quantised + 0.5 : quantised - 0.5);
+						target.biases[j] = code;
+						const double bias_peak = code < 0 ? -static_cast<double>(code) : static_cast<double>(code);
+
+						// Requantisation: output = accumulator * weight_scale * input_scale / output_scale,
+						// evaluated as ((acc >> pre_shift) * multiplier) >> post_shift with the shifts and
+						// multiplier chosen so nothing leaves the accumulator type
+						const double ratio = static_cast<double>(weight_scale) * static_cast<double>(target.input_scale) / static_cast<double>(target.output_scale);
+						const double bound = static_cast<double>(columns) * static_cast<double>(weight_max) * static_cast<double>(activation_max) + bias_peak;
+						choose_requant(ratio, bound, target.pre_shifts[j], target.post_shifts[j], target.multipliers[j]);
+					}
+				}
+				return true;
+			}
+			size_t input_size() const { return layers.empty() ? 0 : layers.front().input_size; }
+			size_t output_size() const { return layers.empty() ? 0 : layers.back().output_size; }
+			size_t layer_count() const { return layers.size(); }
+			// Read-only view of one layer's quantised data (index below layer_count()), for inspecting
+			// or exporting a built model
+			const layer &layer_at(size_t index) const { return layers[index]; }
+			// How many codes one forward() call needs for `scratch` (code_type elements)
+			size_t scratch_size() const { return 2 * widest; }
+			// RAM the quantised weights, biases and per-neuron requantisation parameters take
+			size_t weight_bytes() const
+			{
+				size_t total = 0;
+				for (const layer &current : layers)
+				{
+					total += current.weights.size() * sizeof(weight_type) + current.biases.size() * sizeof(bias_type) +
+							 current.multipliers.size() * sizeof(multiplier_type) + current.pre_shifts.size() + current.post_shifts.size();
+				}
+				return total;
+			}
+			// Float size of one input step and of one output step
+			float input_scale() const { return first_scale; }
+			float output_scale() const { return layers.empty() ? 0.0f : layers.back().output_scale; }
+
+			// Quantises a float input (input_size values) with the input scale
+			void quantise_input(const float *input, code_type *out) const
+			{
+				const double inverse = first_scale > 0.0f ? 1.0 / static_cast<double>(first_scale) : 1.0;
+				const double limit = static_cast<double>(activation_max);
+				for (size_t i = 0; i < input_size(); i++)
+				{
+					const double scaled = static_cast<double>(input[i]) * inverse;
+					if (scaled >= limit)
+					{
+						out[i] = static_cast<code_type>(activation_max);
+					}
+					else if (scaled <= -limit)
+					{
+						out[i] = static_cast<code_type>(-activation_max);
+					}
+					else
+					{
+						out[i] = static_cast<code_type>(std::lround(scaled));
+					}
+				}
+			}
+
+			// Turns one quantised output back into a float
+			float dequantise_output(code_type value) const
+			{
+				return static_cast<float>(value) * output_scale();
+			}
+
+			// Integer inference: `output` gets output_size codes, and `scratch` needs scratch_size()
+			// codes that may be reused between calls. Allocates nothing and does no float arithmetic.
+			bool forward(const code_type *input, code_type *output, code_type *scratch) const
+			{
+				if (layers.empty() || input == nullptr || output == nullptr || scratch == nullptr)
+				{
+					NEUTRON_CERR << "quantised_model: forward needs a built model, an input, an output and scratch\n";
+					return false;
+				}
+
+				// The layer outputs ping-pong between the two halves of the scratch
+				code_type *buffers[2] = {scratch, scratch + widest};
+				const code_type *source = input;
+				code_type *target = buffers[0];
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					const layer &current = layers[i];
+					const weight_type *weights = current.weights.data();
+					const size_t row_step = WeightBits == 4 ? (static_cast<size_t>(current.input_size) + 1) / 2 : static_cast<size_t>(current.input_size);
+					for (size_t j = 0; j < current.output_size; j++)
+					{
+						const weight_type *row = weights + static_cast<size_t>(j) * row_step;
+						accumulator_type accumulator = current.biases[j];
+						if constexpr (WeightBits == 4)
+						{
+							// Two weights per byte, the even input in the low nibble
+							size_t k = 0;
+							for (; k + 1 < current.input_size; k += 2)
+							{
+								const uint8_t byte = row[k / 2];
+								const int32_t low = static_cast<int8_t>(byte << 4) >> 4;
+								const int32_t high = static_cast<int8_t>(byte) >> 4;
+								accumulator += low * static_cast<int32_t>(source[k]) + high * static_cast<int32_t>(source[k + 1]);
+							}
+							if (k < current.input_size)
+							{
+								const int32_t low = static_cast<int8_t>(row[k / 2] << 4) >> 4;
+								accumulator += low * static_cast<int32_t>(source[k]);
+							}
+						}
+						else
+						{
+							for (size_t k = 0; k < current.input_size; k++)
+							{
+								accumulator += static_cast<accumulator_type>(row[k]) * static_cast<accumulator_type>(source[k]);
+							}
+						}
+
+						accumulator_type value = requantise(accumulator, current.pre_shifts[j], current.multipliers[j], current.post_shifts[j]);
+						if (value > activation_max)
+						{
+							value = activation_max;
+						}
+						if (value < -activation_max)
+						{
+							value = -activation_max;
+						}
+						if (current.activation == helper::activation_type::relu && value < 0)
+						{
+							value = 0;
+						}
+						target[j] = static_cast<code_type>(value);
+					}
+					source = target;
+					target = target == buffers[0] ? buffers[1] : buffers[0];
+				}
+
+				for (size_t i = 0; i < layers.back().output_size; i++)
+				{
+					output[i] = source[i];
+				}
+				return true;
+			}
+			// Float in, float out: quantises the input, runs forward() and scales the outputs
+			std::vector<float> forward_pass(const std::vector<float> &inputs) const
+			{
+				std::vector<float> outputs;
+				if (layers.empty() || inputs.size() != input_size())
+				{
+					NEUTRON_CERR << "quantised_model: forward_pass got an input that does not match the model\n";
+					return outputs;
+				}
+
+				std::vector<code_type> quantised(input_size());
+				std::vector<code_type> codes(output_size());
+				std::vector<code_type> scratch(scratch_size());
+				quantise_input(inputs.data(), quantised.data());
+				forward(quantised.data(), codes.data(), scratch.data());
+
+				outputs.resize(output_size());
+				const float step = layers.back().output_scale;
+				for (size_t i = 0; i < outputs.size(); i++)
+				{
+					outputs[i] = static_cast<float>(codes[i]) * step;
+				}
+				return outputs;
+			}
+
+		private:
+			// Picks the shifts and multiplier that turn one row's accumulator into activation codes:
+			// ratio is weight_scale * input_scale / output_scale and bound caps the accumulator, and
+			// the value is evaluated as ((acc >> pre_shift) * multiplier) >> post_shift. The shifts
+			// and the multiplier are chosen so nothing leaves the accumulator type.
+			static void choose_requant(double ratio, double bound, uint8_t &pre_shift_out, uint8_t &post_shift_out, multiplier_type &multiplier_out)
+			{
+				int pre_shift = 0;
+				int post_shift = 0;
+				accumulator_type multiplier = 1;
+				if constexpr (WeightBits == 16)
+				{
+					// 64 bit accumulator: |t| stays under 2^30 and the multiplier under 2^30, so
+					// the product stays under 2^60 and there are about 30 bits of multiplier
+					while (bound / std::ldexp(1.0, pre_shift) > 1073741824.0 && pre_shift < 60)
+					{
+						pre_shift++;
+					}
+					double scaled = ratio * std::ldexp(1.0, pre_shift);
+					while (scaled > 1073741824.0 && pre_shift < 60)
+					{
+						pre_shift++;
+						scaled *= 0.5;
+					}
+					while (scaled < 536870912.0 && post_shift < 60)
+					{
+						post_shift++;
+						scaled *= 2.0;
+					}
+					multiplier = static_cast<accumulator_type>(std::llround(scaled));
+					if (multiplier < 1)
+					{
+						multiplier = 1;
+					}
+					if (multiplier > 1073741824)
+					{
+						multiplier = 1073741824;
+					}
+				}
+				else
+				{
+					// 32 bit accumulator: |t| stays under 32000 and the multiplier under 65535, so
+					// the product stays inside int32
+					while (bound / std::ldexp(1.0, pre_shift) > 32000.0 && pre_shift < 30)
+					{
+						pre_shift++;
+					}
+					double scaled = ratio * std::ldexp(1.0, pre_shift);
+					while (scaled > 60000.0 && pre_shift < 30)
+					{
+						pre_shift++;
+						scaled *= 0.5;
+					}
+					while (scaled < 16384.0 && post_shift < 30)
+					{
+						post_shift++;
+						scaled *= 2.0;
+					}
+					multiplier = static_cast<accumulator_type>(std::lround(scaled));
+					if (multiplier < 1)
+					{
+						multiplier = 1;
+					}
+					if (multiplier > 65535)
+					{
+						multiplier = 65535;
+					}
+				}
+				pre_shift_out = static_cast<uint8_t>(pre_shift);
+				post_shift_out = static_cast<uint8_t>(post_shift);
+				multiplier_out = static_cast<multiplier_type>(multiplier);
+			}
+
+			// The fixed-point requantisation, in integers only: (value + half) then a shift is a
+			// rounding shift for negatives as well as positives
+			static accumulator_type requantise(accumulator_type accumulator, uint8_t pre_shift, multiplier_type multiplier, uint8_t post_shift)
+			{
+				accumulator_type value = accumulator;
+				if (pre_shift > 0)
+				{
+					value = (value + (static_cast<accumulator_type>(1) << (pre_shift - 1))) >> pre_shift;
+				}
+				value = value * static_cast<accumulator_type>(multiplier);
+				if (post_shift > 0)
+				{
+					value = (value + (static_cast<accumulator_type>(1) << (post_shift - 1))) >> post_shift;
+				}
+				return value;
+			}
+
+			// Clamps a rounded code into the symmetric range
+			static int clamp_code(long value, int limit)
+			{
+				if (value < -limit)
+				{
+					return -limit;
+				}
+				if (value > limit)
+				{
+					return limit;
+				}
+				return static_cast<int>(value);
+			}
+
+			std::vector<layer> layers;
+			float first_scale = 0.0f;
+			size_t widest = 0;
+	};
+
+	// Integer inference at 4, 8 or 16 bits per weight
+	using int4_model = quantised_model<4>;
+	using int8_model = quantised_model<8>;
+	using int16_model = quantised_model<16>;
+	// The floating formats float_model can keep its weights and activations in
+	enum class float_format : uint8_t
+	{
+		fp32 = 0,
+		fp16 = 1,
+		bf16 = 2
+	};
+
+	/*
+		A network that runs inference in a chosen floating format: weights, biases and activations
+		are stored in it, which halves the memory for fp16 and bf16, and the arithmetic runs in
+		that width on a core whose FPU has it.
+
+		The compute scalar is the format's own type where the compiler has one (`_Float16`,
+		`__bf16`) and float otherwise. In the float case every multiply and add is rounded back to
+		the format through the exact codecs, so the results repeat on every target, but that
+		fallback is only worth it for the memory saving. Either way each operation is rounded to
+		the format, which is what accumulating in it on hardware does. fp32 is the reference path.
+		Note that a 32 bit FPU (the usual MCU kind) is fastest with fp32: pick fp16 or bf16 when
+		memory matters or when the core has half precision arithmetic.
+	*/
+	template <float_format Format>
+	class float_model
+	{
+		public:
+// The scalar types are used where the compiler has them; define NEUTRON_NO_FLOAT16 or
+// NEUTRON_NO_BFLOAT16 to force the float and codec fallback (what a target without them gets).
+#if defined(__FLT16_MANT_DIG__) && !defined(NEUTRON_NO_FLOAT16)
+			using half_type = _Float16;
+#else
+			using half_type = float; // no scalar half here: compute in float, round through the codec
+#endif
+#if defined(__BFLT16_MANT_DIG__) && !defined(NEUTRON_NO_BFLOAT16)
+			using bfloat_type = __bf16;
+#else
+			using bfloat_type = float;
+#endif
+			// What the arithmetic runs in: the format itself where the compiler has it, else float
+			using scalar = std::conditional_t<Format == float_format::fp16, half_type,
+				std::conditional_t<Format == float_format::bf16, bfloat_type, float>>;
+			// What the values are stored as: float for fp32, the 16 bit encoding for the others
+			using storage_type = std::conditional_t<Format == float_format::fp32, float, uint16_t>;
+
+			struct layer
+			{
+				uint32_t input_size = 0;
+				uint32_t output_size = 0;
+				helper::activation_type activation = helper::activation_type::relu;
+				std::vector<storage_type> weights; // neuron-major [output][input]
+				std::vector<storage_type> biases;
+			};
+
+			// Copies the network into the chosen format. Returns false when it is unusable.
+			bool build(const neutron::network &net)
+			{
+				layers.clear();
+				widest = 0;
+				if (net.layers.empty())
+				{
+					NEUTRON_CERR << "float_model: the network has no layers\n";
+					return false;
+				}
+				for (const neutron::network::layer &current : net.layers)
+				{
+					if (current.weights.size() != static_cast<size_t>(current.input_size) * current.output_size || current.biases.size() != current.output_size)
+					{
+						NEUTRON_CERR << "float_model: a layer's weights or biases do not match its dimensions\n";
+						return false;
+					}
+					if (current.output_size > widest)
+					{
+						widest = current.output_size;
+					}
+				}
+
+				layers.resize(net.layers.size());
+				for (size_t i = 0; i < net.layers.size(); i++)
+				{
+					const neutron::network::layer &source = net.layers[i];
+					layer &target = layers[i];
+					target.input_size = source.input_size;
+					target.output_size = source.output_size;
+					target.activation = source.activation;
+					target.weights.resize(source.weights.size());
+					for (size_t k = 0; k < source.weights.size(); k++)
+					{
+						target.weights[k] = pack(source.weights[k]);
+					}
+					target.biases.resize(source.biases.size());
+					for (size_t j = 0; j < source.biases.size(); j++)
+					{
+						target.biases[j] = pack(source.biases[j]);
+					}
+				}
+				return true;
+			}
+
+			size_t input_size() const { return layers.empty() ? 0 : layers.front().input_size; }
+			size_t output_size() const { return layers.empty() ? 0 : layers.back().output_size; }
+			size_t layer_count() const { return layers.size(); }
+			// How many scalars one forward() call needs for `scratch`
+			size_t scratch_size() const { return 2 * widest; }
+			// RAM the stored weights and biases take
+			size_t weight_bytes() const
+			{
+				size_t total = 0;
+				for (const layer &current : layers)
+				{
+					total += (current.weights.size() + current.biases.size()) * sizeof(storage_type);
+				}
+				return total;
+			}
+			// Packs a float into storage, rounded to the format (exact and identical everywhere)
+			static storage_type pack(float value)
+			{
+				if constexpr (Format == float_format::fp16)
+				{
+					return neutron::binary::fp16_encode(value);
+				}
+				else if constexpr (Format == float_format::bf16)
+				{
+					return neutron::binary::bf16_encode(value);
+				}
+				else
+				{
+					return value;
+				}
+			}
+
+			// Unpacks storage back to float
+			static float unpack(storage_type stored)
+			{
+				if constexpr (Format == float_format::fp16)
+				{
+					return neutron::binary::fp16_decode(stored);
+				}
+				else if constexpr (Format == float_format::bf16)
+				{
+					return neutron::binary::bf16_decode(stored);
+				}
+				else
+				{
+					return stored;
+				}
+			}
+
+			// Storage into the compute scalar
+			static scalar load(storage_type stored)
+			{
+				if constexpr (std::is_same<scalar, float>::value)
+				{
+					return unpack(stored);
+				}
+				else
+				{
+					// the scalar is the format itself, so the stored bits are its bits
+					scalar value = static_cast<scalar>(0.0f);
+					std::memcpy(&value, &stored, sizeof(storage_type));
+					return value;
+				}
+			}
+
+			// Compute scalar back into storage
+			static storage_type store(scalar value)
+			{
+				if constexpr (std::is_same<scalar, float>::value)
+				{
+					return pack(value);
+				}
+				else
+				{
+					storage_type bits = 0;
+					std::memcpy(&bits, &value, sizeof(storage_type));
+					return bits;
+				}
+			}
+
+			// Rounds a scalar back to what the format holds: identity when the scalar is the format,
+			// and the codec round trip when it is the float fallback
+			static scalar narrow(scalar value)
+			{
+				if constexpr (std::is_same<scalar, float>::value && Format != float_format::fp32)
+				{
+					return static_cast<scalar>(unpack(pack(value)));
+				}
+				else
+				{
+					return value;
+				}
+			}
+
+			static scalar multiply(scalar left, scalar right)
+			{
+				return narrow(left * right);
+			}
+
+			static scalar add(scalar left, scalar right)
+			{
+				return narrow(left + right);
+			}
+
+			// Rounds a float input to the format, ready for forward()
+			void encode_input(const float *input, scalar *out) const
+			{
+				for (size_t i = 0; i < input_size(); i++)
+				{
+					out[i] = narrow(static_cast<scalar>(input[i]));
+				}
+			}
+
+			// Widens the outputs of forward() back to floats
+			void decode_output(const scalar *input, float *out) const
+			{
+				for (size_t i = 0; i < output_size(); i++)
+				{
+					out[i] = static_cast<float>(input[i]);
+				}
+			}
+			// Inference in the chosen format: `output` gets output_size scalars, `scratch` needs
+			// scratch_size() scalars that may be reused between calls. Allocates nothing; the only
+			// widening happens when this target has no scalar type for the format.
+			bool forward(const scalar *input, scalar *output, scalar *scratch) const
+			{
+				if (layers.empty() || input == nullptr || output == nullptr || scratch == nullptr)
+				{
+					NEUTRON_CERR << "float_model: forward needs a built model, an input, an output and scratch\n";
+					return false;
+				}
+
+				// The layer outputs ping-pong between the two halves of the scratch
+				scalar *buffers[2] = {scratch, scratch + widest};
+				const scalar *source = input;
+				scalar *target = buffers[0];
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					const layer &current = layers[i];
+					const storage_type *weights = current.weights.data();
+					const storage_type *biases = current.biases.data();
+					for (size_t j = 0; j < current.output_size; j++)
+					{
+						scalar accumulator = load(biases[j]);
+						const storage_type *row = weights + static_cast<size_t>(j) * current.input_size;
+						for (size_t k = 0; k < current.input_size; k++)
+						{
+							accumulator = add(accumulator, multiply(load(row[k]), source[k]));
+						}
+						if (current.activation == helper::activation_type::relu)
+						{
+							const scalar zero = static_cast<scalar>(0.0f);
+							accumulator = accumulator > zero ? accumulator : zero;
+						}
+						target[j] = narrow(accumulator);
+					}
+					source = target;
+					target = target == buffers[0] ? buffers[1] : buffers[0];
+				}
+
+				for (size_t i = 0; i < layers.back().output_size; i++)
+				{
+					output[i] = source[i];
+				}
+				return true;
+			}
+
+			// Float in, float out: rounds the input to the format, runs forward() and widens the
+			// outputs back
+			std::vector<float> forward_pass(const std::vector<float> &inputs) const
+			{
+				std::vector<float> outputs;
+				if (layers.empty() || inputs.size() != input_size())
+				{
+					NEUTRON_CERR << "float_model: forward_pass got an input that does not match the model\n";
+					return outputs;
+				}
+
+				std::vector<scalar> encoded(input_size());
+				std::vector<scalar> results(output_size());
+				std::vector<scalar> scratch(scratch_size());
+				encode_input(inputs.data(), encoded.data());
+				forward(encoded.data(), results.data(), scratch.data());
+				outputs.resize(output_size());
+				decode_output(results.data(), outputs.data());
+				return outputs;
+			}
+
+		private:
+			std::vector<layer> layers;
+			size_t widest = 0;
+	};
+
+	// Inference in a chosen floating format
+	using fp32_model = float_model<float_format::fp32>;
+	using fp16_model = float_model<float_format::fp16>;
+	using bf16_model = float_model<float_format::bf16>;
 }
 
 #endif

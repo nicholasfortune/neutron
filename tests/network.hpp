@@ -334,6 +334,61 @@ namespace network
 		return test.passed();
 	}
 
+	inline bool save_bytes_roundtrip()
+	{
+		context test("network: save_bytes_roundtrip");
+
+		// save_bytes() and from_bytes() are the file-free pair for targets without file I/O; they
+		// must produce the same networks as save_network() and read_network()
+		neutron::network saved = fixed_network();
+
+		neutron::binary::save_options plain;
+		std::vector<uint8_t> plain_bytes;
+		if (!test.expect(saved.save_bytes(plain_bytes), "save_bytes failed on a plain image"))
+		{
+			return test.passed();
+		}
+		neutron::network from_memory = neutron::network::from_bytes(plain_bytes.data(), plain_bytes.size());
+		test.expect(from_memory.layers.size() == saved.layers.size(), "the layer count did not survive save_bytes/from_bytes");
+		for (size_t i = 0; i < saved.layers.size() && i < from_memory.layers.size(); i++)
+		{
+			const std::string layer = "layer " + std::to_string(i);
+			test.expect(from_memory.layers[i].weights == saved.layers[i].weights, layer + " weights did not survive save_bytes/from_bytes");
+			test.expect(from_memory.layers[i].biases == saved.layers[i].biases, layer + " biases did not survive save_bytes/from_bytes");
+			test.expect(from_memory.layers[i].input_size == saved.layers[i].input_size, layer + " input size did not survive save_bytes/from_bytes");
+			test.expect(from_memory.layers[i].output_size == saved.layers[i].output_size, layer + " output size did not survive save_bytes/from_bytes");
+		}
+
+		// With options: quantised weights, checksums and error correction
+		neutron::binary::save_options options;
+		options.weights_dtype = neutron::binary::dtype::int8;
+		options.ecc_strength = 4;
+		options.info.name = "bytes";
+		std::vector<uint8_t> fancy;
+		test.expect(saved.save_bytes(fancy, options), "save_bytes failed with options");
+		neutron::binary::image view;
+		test.expect(view.parse(fancy.data(), fancy.size()), "the options image does not parse");
+		test.expect(view.head.ecc_scheme == neutron::binary::ecc_reed_solomon && view.head.ecc_strength == 4, "the ecc parity is missing from the byte image");
+		test.expect(view.head.meta_size > 0, "the metadata is missing from the byte image");
+
+		temp_file file("bytes_roundtrip");
+		saved.save_network(file.name(), options);
+		neutron::network from_file = neutron::network::read_network(file.name());
+		neutron::network fancy_memory = neutron::network::from_bytes(fancy.data(), fancy.size());
+		test.expect(fancy_memory.layers.size() == from_file.layers.size(), "the file and byte images disagree on the layer count");
+		for (size_t i = 0; i < from_file.layers.size() && i < fancy_memory.layers.size(); i++)
+		{
+			test.expect(fancy_memory.layers[i].weights == from_file.layers[i].weights, "the file and byte images disagree on the weights");
+			test.expect(fancy_memory.layers[i].biases == from_file.layers[i].biases, "the file and byte images disagree on the biases");
+		}
+
+		// Rubbish is refused instead of being read as a network
+		test.expect(neutron::network::from_bytes(plain_bytes.data(), 8).layers.empty(), "a truncated image was accepted");
+		test.expect(neutron::network::from_bytes(nullptr, 0).layers.empty(), "an empty image was accepted");
+
+		return test.passed();
+	}
+
 	inline bool single_layer_roundtrip()
 	{
 		context test("network: single_layer_roundtrip");
@@ -965,6 +1020,7 @@ namespace network
 			{"save_network", save_network},
 			{"read_network", read_network},
 			{"save_read_roundtrip", save_read_roundtrip},
+			{"save_bytes_roundtrip", save_bytes_roundtrip},
 			{"single_layer_roundtrip", single_layer_roundtrip},
 			{"forward_pass", forward_pass},
 			{"backpropagation", backpropagation},
