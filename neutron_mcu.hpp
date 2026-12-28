@@ -66,7 +66,7 @@ namespace neutron
 			const void *post_shifts;
 			uint16_t input_size;
 			uint16_t output_size;
-			uint8_t activation; // 0 = relu, 1 = linear: the same codes .neu files store
+			uint8_t activation; // 0 = relu, 1 = linear: the codes .neu files store except softmax, which exports as logits
 		};
 
 		namespace detail

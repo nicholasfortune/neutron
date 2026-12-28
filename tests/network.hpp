@@ -1013,6 +1013,122 @@ namespace network
 		return test.passed();
 	}
 
+	inline bool softmax_activation()
+	{
+		context test("network: softmax_activation");
+
+		// Equal logits give a uniform distribution and the logits stay in pre_activations
+		neutron::network equal({1, 2});
+		equal.layers[0].weights = {0.0f, 0.0f};
+		equal.layers[0].biases = {0.0f, 0.0f};
+		equal.layers[0].activation = neutron::helper::activation_type::softmax;
+		neutron::network::output result = equal.forward_pass({1.0f});
+		test.expect_vec_near(result.outputs, {0.5f, 0.5f}, 1e-6f, "softmax of equal logits is not uniform");
+		test.expect_vec_near(result.pre_activations, {0.0f, 0.0f}, 0.0f, "softmax did not keep the logits as pre-activations");
+
+		// Large logits do not overflow
+		equal.layers[0].biases = {1000.0f, -1000.0f};
+		result = equal.forward_pass({1.0f});
+		test.expect(std::isfinite(result.outputs[0]) && std::isfinite(result.outputs[1]) && std::fabs(result.outputs[0] - 1.0f) < 1e-5f,
+					"softmax overflowed on large logits");
+
+		// Exact gradients: logits (1, 1), probabilities (0.5, 0.5), target (1, 0), input 1
+		neutron::network exact({1, 2});
+		exact.layers[0].weights = {1.0f, 1.0f};
+		exact.layers[0].biases = {0.0f, 0.0f};
+		exact.layers[0].activation = neutron::helper::activation_type::softmax;
+		result = exact.forward_pass({1.0f});
+		test.expect_vec_near(result.outputs, {0.5f, 0.5f}, 1e-6f, "softmax outputs are wrong");
+		test.expect_near(exact.sample_loss(result, {1.0f, 0.0f}), 0.3465736f, 1e-4f, "the cross-entropy loss is wrong");
+		neutron::network::backprop_gradients gradients = exact.backpropagation(result, {1.0f, 0.0f});
+		if (test.expect(gradients.weights.size() == 1 && gradients.biases.size() == 1, "softmax backpropagation produced no gradients"))
+		{
+			test.expect_vec_near(gradients.biases[0], {-0.5f, 0.5f}, 1e-5f, "softmax bias gradients are wrong");
+			test.expect_vec_near(gradients.weights[0], {-0.5f, 0.5f}, 1e-5f, "softmax weight gradients are wrong");
+		}
+
+		// A confident correct prediction has almost no loss and almost no gradient
+		exact.layers[0].biases = {10.0f, -10.0f};
+		result = exact.forward_pass({1.0f});
+		test.expect(exact.sample_loss(result, {1.0f, 0.0f}) < 1e-4f, "a confident correct prediction still has a large loss");
+		gradients = exact.backpropagation(result, {1.0f, 0.0f});
+		if (test.expect(gradients.biases.size() == 1, "the confident prediction produced no gradients"))
+		{
+			test.expect_vec_near(gradients.biases[0], {0.0f, 0.0f}, 1e-4f, "a confident correct prediction still produced bias gradients");
+		}
+
+		// Hidden softmax is refused by the forward pass, training and file loading
+		neutron::network hidden({1, 2, 1});
+		hidden.layers[0].activation = neutron::helper::activation_type::softmax;
+		test.expect(hidden.forward_pass({1.0f}).outputs.empty(), "a hidden softmax forward pass was accepted");
+		neutron::network::train_workspace workspace;
+		test.expect(hidden.train_step({1.0f}, {0.0f}, 0.01f, workspace) < 0.0f, "a hidden softmax training step was accepted");
+		temp_file bad_file("hidden_softmax_file");
+		hidden.save_network(bad_file.name());
+		test.expect(neutron::network::read_network(bad_file.name()).layers.empty(), "a file with a hidden softmax layer was loaded");
+
+		// A softmax output survives a save and read
+		neutron::network saved({1, 2});
+		saved.layers[0].weights = {1.0f, -1.0f};
+		saved.layers[0].biases = {0.5f, -0.5f};
+		saved.layers[0].activation = neutron::helper::activation_type::softmax;
+		temp_file file("softmax_roundtrip");
+		saved.save_network(file.name());
+		neutron::network loaded = neutron::network::read_network(file.name());
+		if (test.expect(loaded.layers.size() == 1 && loaded.layers[0].activation == neutron::helper::activation_type::softmax, "softmax did not survive the roundtrip"))
+		{
+			test.expect_vec_near(loaded.forward_pass({0.25f}).outputs, saved.forward_pass({0.25f}).outputs, 1e-5f, "the reloaded softmax outputs differ");
+		}
+
+		return test.passed();
+	}
+
+	inline bool softmax_training()
+	{
+		context test("network: softmax_training");
+
+		neutron::network net({1, 2}, 11u);
+		net.layers[0].activation = neutron::helper::activation_type::softmax;
+		neutron::network::train_workspace workspace;
+		const std::vector<std::vector<float>> inputs = {{0.0f}, {1.0f}};
+		const std::vector<std::vector<float>> targets = {{1.0f, 0.0f}, {0.0f, 1.0f}};
+
+		double before = 0.0;
+		for (size_t s = 0; s < inputs.size(); s++)
+		{
+			before += net.sample_loss(net.forward_pass(inputs[s]), targets[s]);
+		}
+		before /= static_cast<double>(inputs.size());
+
+		double last = before;
+		for (int epoch = 0; epoch < 500; epoch++)
+		{
+			double total = 0.0;
+			for (size_t s = 0; s < inputs.size(); s++)
+			{
+				const float loss = net.train_step(inputs[s], targets[s], 0.5f, workspace);
+				if (test.expect(loss >= 0.0f && std::isfinite(loss), "softmax training produced a bad loss"))
+				{
+					total += loss;
+				}
+			}
+			last = total / static_cast<double>(inputs.size());
+		}
+		test.expect(last < before * 0.1, "softmax training did not reduce the cross-entropy (from " + std::to_string(before) + " to " + std::to_string(last) + ")");
+
+		const neutron::network::output first = net.forward_pass({0.0f});
+		const neutron::network::output second = net.forward_pass({1.0f});
+		test.expect(first.outputs.size() == 2 && second.outputs.size() == 2, "the trained softmax network returned the wrong output size");
+		if (first.outputs.size() == 2 && second.outputs.size() == 2)
+		{
+			test.expect(first.outputs[0] > 0.9f && second.outputs[1] > 0.9f, "the trained classifier does not separate the inputs");
+			test.expect_near(first.outputs[0] + first.outputs[1], 1.0f, 1e-5f, "the softmax probabilities do not sum to one");
+			test.expect_near(second.outputs[0] + second.outputs[1], 1.0f, 1e-5f, "the softmax probabilities do not sum to one");
+		}
+
+		return test.passed();
+	}
+
 	inline bool network()
 	{
 		return testman::run_suite("network", {
@@ -1025,6 +1141,8 @@ namespace network
 			{"forward_pass", forward_pass},
 			{"backpropagation", backpropagation},
 			{"linear_activation", linear_activation},
+			{"softmax_activation", softmax_activation},
+			{"softmax_training", softmax_training},
 			{"activation_roundtrip", activation_roundtrip},
 			{"apply_gradients", apply_gradients},
 			{"train_step", train_step},

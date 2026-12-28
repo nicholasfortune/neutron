@@ -152,6 +152,8 @@ For both families `forward()` is the embedded entry point and the float in, floa
 
 The command prints the layers and sample counts, the model tables' size in flash plus the size of the golden vectors, the scratch RAM the kernel needs and, with `-vectors`, the quantised model's worst output error against the float network on those vectors.
 
+A softmax model is exported as **logits**: the tables and golden vector output codes are the last layer's logits (the last layer's activation in `neutron_model_layers()` is linear), so `argmax` on the device picks the class and probabilities are a host-side softmax. The reported worst output error is then measured in probability space, after applying softmax to the dequantised logits, so it stays meaningful and bounded. If the model carries calibration metadata (from `neutroncli calibrate`), the generated header also includes `NEUTRON_MODEL_TEMPERATURE` and `NEUTRON_MODEL_OUTPUT_BIAS[]` so the sketch can compute calibrated probabilities from the logit codes.
+
 The header holds the tables (`NEUTRON_MODEL_L0_WEIGHTS` and friends, in `PROGMEM` on AVR), the `NEUTRON_MODEL_*` sizes and scales, and `neutron_model_layers()`, a template that fills the layer table the kernel takes and does not compile if the array is smaller than `NEUTRON_MODEL_LAYER_COUNT`:
 
 ```cpp
@@ -189,19 +191,45 @@ That prints `golden vectors matched: 4/4` (the sketch takes 4.8 KB of flash and 
 
 `neutroncli train "data.csv" "model.neu" 4 16 8 1 -epochs 2000 -lr 0.01 -seed 42`
 
-The CSV is comma separated numbers, one sample per line, with an optional header line. The first layer size is how many input columns there are and the last is how many output columns there are. Hidden layers are ReLU, the output layer is linear unless you pass `-output relu`.
+The CSV is comma separated numbers, one sample per line, with an optional header line. The first layer size is how many input columns there are and the last is how many output columns there are. Hidden layers are ReLU, the output layer is linear unless you pass `-output softmax` (classification) or `-output relu`.
 
 - `-dtype fp16|int8|int4|...` stores the weights in that format. Biases stay fp32 unless you also pass `-bias-dtype`, because quantised biases wreck calibrated outputs for barely any size saving.
 - `-ecc 16` adds Reed-Solomon error correction, even numbers 2 to 254 are good strengths.
 - `-name` and `-desc` save a name and description inside the file.
 - `-epochs`, `-lr` and `-seed` do what you think. The seed that was used is always printed, so any run can be repeated.
 - `-batch 32` averages the gradients over 32 samples per weight update (default 1: one update per sample, the original SGD), and `-threads 8` spreads those batches over 8 worker threads. `-threads` on its own picks a batch of 8 samples per thread, and `-batch` on its own uses one thread per hardware thread. Both numbers are printed at the start of a run, and a run repeats for a given thread count.
+- `-val "val.csv"` scores the model after every epoch and prints validation loss and accuracy alongside training loss, tracks the best validation epoch, and reports it in the summary. `-save-best` writes that best epoch to the output file instead of the last one. Training always prints the wall time.
+- `-shuffle` reshuffles the sample order every epoch using the same seed, so a run is still reproducible. Batches use the same order without copying the dataset.
+- `-load "old.neu"` continues training or fine-tunes an existing model. The layer sizes become optional and must match the loaded network; its name, description, labels and preprocessing note are kept unless overridden. Training metadata describes the new run, and any old calibration is dropped as stale.
+- `-labels "cat,dog,bird"` stores class labels (one per output, or two for a single output classifier). `-preprocess "x/255"` stores a note on how inputs are prepared. The training CSV's CRC-32 and byte length fingerprint the dataset automatically.
 
-Afterwards `neutroncli forward "model.neu" 0.1 0.2 0.3 0.4` runs a prediction, `neutroncli verify "model.neu"` checks every checksum, `neutroncli repair "broken.neu" "fixed.neu"` uses the error correction parity to write a repaired copy, and `neutroncli read "model.neu"` prints the metadata and weights.
+Afterwards `neutroncli forward "model.neu" 0.1 0.2 0.3 0.4` runs a prediction, `neutroncli verify "model.neu"` checks every checksum, `neutroncli repair "broken.neu" "fixed.neu"` uses the error correction parity to write a repaired copy, and `neutroncli read "model.neu"` prints the metadata and weights. `neutroncli read --json "model.neu"` prints one JSON object instead: format version, ECC details, architecture with activation names, every metadata field (training, labels, preprocessing, dataset fingerprint, calibration) and the tensor map with dtypes, sizes, scales and checksums.
+
+### Classification, evaluation and calibration
+
+`-output softmax` trains the last layer with cross-entropy and reports the mean cross-entropy over the outputs (the same convention as the MSE loss). The network keeps the logits in `pre_activations`, so softmax probabilities can be inspected without recomputing them. Softmax is only valid on the output layer; hidden softmax layers are refused.
+
+```bash
+neutroncli train "digits.csv" "digits.neu" 64 32 10 -output softmax -labels "0,1,2,3,4,5,6,7,8,9" \
+    -val "digits_val.csv" -save-best -shuffle -seed 42 -name "digits"
+neutroncli eval "digits.neu" "digits_test.csv"
+neutroncli eval "digits.neu" "digits_test.csv" -json
+```
+
+`neutroncli eval` reports mean loss, accuracy, a confusion matrix and per-class precision, recall, f1 and support, using the stored labels for the class names. A single output is treated as a two class classifier on a 0.5 threshold. `-json` gives the same numbers as one object; `-calibrated` applies calibration parameters stored in the file.
+
+```bash
+neutroncli calibrate "digits.neu" "digits_val.csv" -out "digits_calibrated.neu"
+neutroncli eval "digits_calibrated.neu" "digits_test.csv" -calibrated
+```
+
+`calibrate` fits `p = softmax(logits / temperature + bias)` by cross-entropy (a damped Newton method with a small pull towards temperature 1 and zero bias so separable data cannot run away), prints the temperature, biases and before/after loss and accuracy, and writes the parameters as model metadata. It needs two or more outputs, keeps the original ECC strength unless overridden with `-ecc`, reuses the original weight/bias dtypes when every tensor of each role shares one (unless overridden with `-dtype`/`-bias-dtype`), and its parameters are used by `eval -calibrated` and emitted into exported MCU headers.
+
+For a Python consumer, `neutroncli read --json` dumps metadata, architecture and the tensor map without needing a parser for the compact binary metadata; the weights themselves still live in the `.neu` tensor blocks described in [BINARY.md](BINARY.md).
 
 
 # Using Neutron as a library
-The **entire neutron project can be ran with a single header file**, just put it in your project folder and you're done. Only the CLI needs the extra files (`dataset.hpp` for reading CSVs, `parallel.hpp` for multithreaded training, `export.hpp` for the `export` command and `tests/` for the test suite), and `neutron_mcu.hpp` is the separate no-standard-library kernel for targets like Arduino AVR.
+The **entire neutron project can be ran with a single header file**, just put it in your project folder and you're done. Only the CLI needs the extra files (`dataset.hpp` for reading CSVs, `parallel.hpp` for multithreaded training, `export.hpp` for the `export` command, `report.hpp` for evaluation/calibration/JSON reporting and `tests/` for the test suite), and `neutron_mcu.hpp` is the separate no-standard-library kernel for targets like Arduino AVR.
 ```
 #include "neutron.hpp"
 

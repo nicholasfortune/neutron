@@ -1,0 +1,36 @@
+{
+  "input_scale": 0.007874015748031496,
+  "digits": {
+    "arch": [
+      196,
+      64,
+      10
+    ],
+    "params": 13184,
+    "biases": 74,
+    "macs": 13184,
+    "act_scales": [
+      0.019834746378614918
+    ],
+    "accuracy_float": 96.3,
+    "accuracy_int8": 96.3,
+    "test_count": 1000
+  },
+  "race": {
+    "arch": [
+      10,
+      32,
+      16,
+      2
+    ],
+    "params": 864,
+    "biases": 50,
+    "macs": 864,
+    "act_scales": [
+      0.016162762015992496,
+      0.014777143510119797
+    ],
+    "int8_laps_40s": 7.04,
+    "int8_on_track_pct": 99.7
+  }
+}

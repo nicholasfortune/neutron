@@ -98,10 +98,24 @@ are skipped, duplicate tags and truncated records are invalid.
 | 6 | UTF-8 | producer (tool and version) |
 | 7 | `uint64` | creation time, unix seconds (0 = not written) |
 | 8 | `uint32 seed, uint32 epochs, float learning_rate, float final_loss, uint32 samples` | training summary |
+| 9 | `uint32 count`, then `{uint32 length, UTF-8 bytes}` per label | class labels, one per output (two for a single output classifier) |
+| 10 | `float temperature, uint32 count, float bias[count]` | calibration: `p = softmax(logits / temperature + bias)`; `bias` may be empty (temperature only) and `bias[0]` is the softmax gauge zero |
+| 11 | UTF-8 | preprocessing notes, how inputs are prepared for the model |
+| 12 | `uint32 crc32, uint64 bytes` | fingerprint of the training CSV file's bytes |
 
-Tags 1 and 2 are required for a network file; 3 to 8 are optional descriptive metadata (tier one)
-and never change how the weights are interpreted. Activation codes are the ones from the model
-format: 0 = ReLU, 1 = linear.
+Tags 1 and 2 are required for a network file; 3 to 12 are optional descriptive metadata (tier one)
+and never change how the weights are interpreted. Unknown tags are skipped, so readers written
+before tags 9 to 12 existed still read files that carry them. Labels use explicit lengths rather
+than newline separators so any UTF-8 text round-trips. The calibration payload is accepted when
+the temperature is finite and positive, the bias count matches the payload length, and every bias
+is finite; invalid records are ignored on read and never written.
+
+Activation codes in tag 2 are part of the model format: 0 = ReLU, 1 = linear, 2 = softmax.
+Softmax is only valid on the output layer (readers refuse a hidden softmax) and is paired with
+cross-entropy training. A pre-1.0 reader that does not know code 2 treats it as an unknown
+activation and falls back to ReLU; the output layer's pre-activations remain available as logits
+in the tensor map, which is how integer exports of softmax models work. The file version stays
+`300`: the records are optional extensions of v3, not a new layout.
 
 ## Checksums
 
@@ -141,7 +155,7 @@ at `ecc_offset` (or `file_size` when `ecc_scheme = 0`) and ignore it.
 |---|---|
 | v1 | no magic, `uint32` block sizes, config = input size |
 | v2 | config gained one activation code per layer |
-| v3 | this document: magic, header checksum, typed tensor map, 64-bit offsets, metadata records, optional Reed-Solomon |
+| v3 | this document: magic, header checksum, typed tensor map, 64-bit offsets, metadata records, optional Reed-Solomon; v3.00 metadata later extended with tags 9-12 (labels, calibration, preprocessing, dataset) and activation code 2 (softmax output) without changing the version |
 
 v3 is the only version Neutron reads or writes. Files without the `NEU3` magic are not neutron
 files and are rejected.

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 #include "harness.hpp"
@@ -971,6 +972,133 @@ namespace binary
 		return test.passed();
 	}
 
+	inline bool v3_metadata_extended()
+	{
+		context test("binary: v3_metadata_extended");
+
+		neutron::binary::model_info info;
+		info.name = "classifier";
+		info.labels = {"cat", "dog", "bird"};
+		info.preprocessing = "x / 255";
+		info.has_dataset = true;
+		info.dataset_crc32 = 0xDEADBEEFu;
+		info.dataset_bytes = 123456789ull;
+		info.has_calibration = true;
+		info.temperature = 1.75f;
+		info.bias = {0.0f, -0.25f, 1.5f};
+
+		const std::vector<uint8_t> meta = neutron::binary::build_metadata(3, {{3, 4, 0}, {4, 3, 2}}, info);
+		std::vector<neutron::binary::metadata_record> records;
+		if (!test.expect(neutron::binary::metadata_parse(meta.data(), meta.size(), records), "the extended metadata did not parse"))
+		{
+			return test.passed();
+		}
+		neutron::binary::metadata_record record;
+		if (test.expect(neutron::binary::metadata_find(records, 9, record), "the labels record is missing"))
+		{
+			test.expect(record.length >= 4 && neutron::binary::get_u32(record.payload) == 3, "the labels count is wrong");
+			size_t offset = 4;
+			const char *expected[] = {"cat", "dog", "bird"};
+			for (size_t i = 0; i < 3 && offset + 4 <= record.length; i++)
+			{
+				const uint32_t length = neutron::binary::get_u32(record.payload + offset);
+				offset += 4;
+				if (offset + length <= record.length)
+				{
+					test.expect(std::string(reinterpret_cast<const char *>(record.payload + offset), length) == expected[i], "a label is wrong");
+				}
+				offset += length;
+			}
+			test.expect(offset == record.length, "the labels record has trailing bytes");
+		}
+		if (test.expect(neutron::binary::metadata_find(records, 10, record) && record.length == 8 + 3 * 4, "the calibration record is the wrong size"))
+		{
+			test.expect_near(neutron::binary::get_f32(record.payload), 1.75f, 1e-6f, "the calibration temperature is wrong");
+			test.expect(neutron::binary::get_u32(record.payload + 4) == 3, "the calibration bias count is wrong");
+			test.expect_near(neutron::binary::get_f32(record.payload + 8), 0.0f, 0.0f, "bias 0 is wrong");
+			test.expect_near(neutron::binary::get_f32(record.payload + 12), -0.25f, 1e-6f, "bias 1 is wrong");
+			test.expect_near(neutron::binary::get_f32(record.payload + 16), 1.5f, 1e-6f, "bias 2 is wrong");
+		}
+		test.expect(neutron::binary::metadata_find(records, 11, record) &&
+						std::string(reinterpret_cast<const char *>(record.payload), record.length) == "x / 255",
+					"the preprocessing record is wrong");
+		test.expect(neutron::binary::metadata_find(records, 12, record) && record.length == 12 &&
+						neutron::binary::get_u32(record.payload) == 0xDEADBEEFu && neutron::binary::get_u64(record.payload + 4) == 123456789ull,
+					"the dataset record is wrong");
+
+		// A plain model_info does not write any of the optional extended tags
+		const std::vector<uint8_t> plain = neutron::binary::build_metadata(2, {{2, 1, 0}}, neutron::binary::model_info{});
+		std::vector<neutron::binary::metadata_record> plain_records;
+		test.expect(neutron::binary::metadata_parse(plain.data(), plain.size(), plain_records), "the plain metadata did not parse");
+		for (const neutron::binary::metadata_record &entry : plain_records)
+		{
+			test.expect(entry.tag < 9, "a plain model wrote an optional metadata tag");
+		}
+
+		// Through a real file: save, read_model_info roundtrip
+		{
+			temp_file file("metadata_extended");
+			neutron::network net({3, 4, 3}, 5u);
+			net.layers.back().activation = neutron::helper::activation_type::softmax;
+			neutron::binary::save_options options;
+			options.info = info;
+			net.save_network(file.name(), options);
+
+			neutron::binary::model_info loaded;
+			if (test.expect(neutron::binary::read_model_info(file.name(), loaded), "read_model_info failed on the extended file"))
+			{
+				test.expect(loaded.labels == info.labels, "the labels did not survive the roundtrip");
+				test.expect(loaded.preprocessing == info.preprocessing, "the preprocessing did not survive the roundtrip");
+				test.expect(loaded.has_dataset && loaded.dataset_crc32 == info.dataset_crc32 && loaded.dataset_bytes == info.dataset_bytes, "the dataset fingerprint did not survive the roundtrip");
+				test.expect(loaded.has_calibration && std::fabs(loaded.temperature - info.temperature) < 1e-6f && loaded.bias.size() == 3, "the calibration did not survive the roundtrip");
+			}
+		}
+
+		// Temperature without biases is valid too; invalid calibration is not written
+		{
+			temp_file file("metadata_temperature");
+			neutron::network net({2, 1});
+			neutron::binary::save_options options;
+			options.info.has_training = true;
+			options.info.training.epochs = 5;
+			options.info.has_calibration = true;
+			options.info.temperature = 2.5f;
+			net.save_network(file.name(), options);
+			neutron::binary::model_info loaded;
+			test.expect(neutron::binary::read_model_info(file.name(), loaded) && loaded.has_calibration &&
+							std::fabs(loaded.temperature - 2.5f) < 1e-6f && loaded.bias.empty(),
+						"a temperature only calibration did not survive the roundtrip");
+
+			// A reused model_info must not keep metadata from the previous file
+			loaded.labels = {"stale"};
+			loaded.preprocessing = "stale";
+			temp_file plain_file("metadata_plain");
+			neutron::network plain_net({2, 1});
+			plain_net.save_network(plain_file.name());
+			test.expect(neutron::binary::read_model_info(plain_file.name(), loaded) && loaded.labels.empty() &&
+							loaded.preprocessing.empty() && !loaded.has_calibration && !loaded.has_training,
+						"read_model_info did not clear fields from a reused struct");
+		}
+		{
+			neutron::binary::model_info invalid;
+			invalid.has_calibration = true;
+			invalid.temperature = 0.0f;
+			const std::vector<uint8_t> invalid_meta = neutron::binary::build_metadata(2, {{2, 1, 0}}, invalid);
+			std::vector<neutron::binary::metadata_record> invalid_records;
+			test.expect(neutron::binary::metadata_parse(invalid_meta.data(), invalid_meta.size(), invalid_records), "the invalid temperature metadata did not parse");
+			neutron::binary::metadata_record missing;
+			test.expect(!neutron::binary::metadata_find(invalid_records, 10, missing), "a zero calibration temperature was written");
+
+			invalid.temperature = 1.5f;
+			invalid.bias = {std::numeric_limits<float>::quiet_NaN()};
+			const std::vector<uint8_t> nan_meta = neutron::binary::build_metadata(2, {{2, 1, 0}}, invalid);
+			neutron::binary::metadata_parse(nan_meta.data(), nan_meta.size(), invalid_records);
+			test.expect(!neutron::binary::metadata_find(invalid_records, 10, missing), "a NaN calibration bias was written");
+		}
+
+		return test.passed();
+	}
+
 	inline bool binary()
 	{
 		return testman::run_suite("binary", {
@@ -985,6 +1113,7 @@ namespace binary
 			{"v3_validation", v3_validation},
 			{"v3_fuzz", v3_fuzz},
 			{"v3_metadata", v3_metadata},
+			{"v3_metadata_extended", v3_metadata_extended},
 		});
 	}
 }

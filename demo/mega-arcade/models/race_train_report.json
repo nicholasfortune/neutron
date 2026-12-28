@@ -1,0 +1,74 @@
+{
+  "arch": [
+    10,
+    32,
+    16,
+    2
+  ],
+  "best_round": 2,
+  "best": {
+    "round": 2,
+    "min_laps": 7.04,
+    "mean_laps": 7.101999999999999,
+    "min_on": 99.7,
+    "results": [
+      [
+        7.04,
+        99.7
+      ],
+      [
+        7.06,
+        99.8
+      ],
+      [
+        7.1,
+        99.8
+      ],
+      [
+        7.12,
+        99.8
+      ],
+      [
+        7.19,
+        100.0
+      ]
+    ],
+    "scales": [
+      0.016162762015992496,
+      0.014777143510119797
+    ]
+  },
+  "timing": {
+    "time_expert_search_s": null,
+    "time_dataset_gen_s": 0.2946286329970462,
+    "train_calls": [
+      {
+        "round": 0,
+        "seconds": 7.33,
+        "samples": 6480,
+        "epochs": 200
+      },
+      {
+        "round": 1,
+        "seconds": 9.96,
+        "samples": 8640,
+        "epochs": 200,
+        "dagger_added": 2160,
+        "dagger_collect_s": 1.73
+      },
+      {
+        "round": 2,
+        "seconds": 12.64,
+        "samples": 10800,
+        "epochs": 200,
+        "dagger_added": 2160,
+        "dagger_collect_s": 2.25
+      }
+    ],
+    "time_eval_s": 2.8938309700024547,
+    "time_total_s": 37.12,
+    "final_samples": 10800
+  },
+  "expert_40s_laps": 7.18,
+  "target_laps": 6.8
+}

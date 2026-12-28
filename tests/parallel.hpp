@@ -382,6 +382,68 @@ namespace parallel
 		return test.passed();
 	}
 
+	inline bool train_batch_order()
+	{
+		context test("parallel: train_batch_order");
+
+		const std::vector<std::vector<float>> inputs = make_inputs(48);
+		const std::vector<std::vector<float>> targets = make_targets(48);
+		std::vector<size_t> order(48);
+		std::vector<std::vector<float>> ordered_inputs(48);
+		std::vector<std::vector<float>> ordered_targets(48);
+		for (size_t i = 0; i < 48; i++)
+		{
+			order[i] = 47 - i;
+			ordered_inputs[i] = inputs[order[i]];
+			ordered_targets[i] = targets[order[i]];
+		}
+
+		// A full batch with an order matches training on the rows already reordered
+		neutron::network reference = threaded_network();
+		neutron::network ordered = threaded_network();
+		const float reference_loss = sequential_batch(reference, ordered_inputs, ordered_targets, 0, 48, 0.01f);
+		neutron::parallel::trainer single(ordered, 1);
+		const float ordered_loss = single.train_batch(inputs, targets, 0, 48, 0.01f, &order);
+		test.expect(ordered_loss == reference_loss, "the ordered batch reported a different loss");
+		test.expect(ordered.layers[0].weights == reference.layers[0].weights, "the ordered batch trained different layer 0 weights");
+		test.expect(ordered.layers[0].biases == reference.layers[0].biases, "the ordered batch trained different layer 0 biases");
+		test.expect(ordered.layers[1].weights == reference.layers[1].weights, "the ordered batch trained different layer 1 weights");
+		test.expect(ordered.layers[1].biases == reference.layers[1].biases, "the ordered batch trained different layer 1 biases");
+
+		// A middle batch follows the order for its own range only
+		neutron::network reference_part = threaded_network();
+		neutron::network ordered_part = threaded_network();
+		const float part_reference_loss = sequential_batch(reference_part, ordered_inputs, ordered_targets, 5, 20, 0.01f);
+		neutron::parallel::trainer part(ordered_part, 1);
+		const float part_loss = part.train_batch(inputs, targets, 5, 20, 0.01f, &order);
+		test.expect(part_loss == part_reference_loss, "a partial ordered batch reported a different loss");
+		test.expect(ordered_part.layers[0].weights == reference_part.layers[0].weights, "a partial ordered batch trained different weights");
+
+		// Four threads agree with one thread up to the gradient summation order
+		neutron::network threaded = threaded_network();
+		neutron::parallel::trainer many(threaded, 4);
+		const float threaded_loss = many.train_batch(inputs, targets, 0, 48, 0.01f, &order);
+		test.expect(threaded_loss == ordered_loss, "the four thread ordered batch reported a different loss");
+		test.expect_vec_near(threaded.layers[0].weights, ordered.layers[0].weights, 1e-4f, "the four thread ordered batch drifted on layer 0 weights");
+		test.expect_vec_near(threaded.layers[1].biases, ordered.layers[1].biases, 1e-4f, "the four thread ordered batch drifted on layer 1 biases");
+
+		// A malformed order is refused and nothing moves
+		neutron::network untouched = threaded_network();
+		neutron::parallel::trainer guarded(untouched, 1);
+		std::vector<size_t> short_order(10, 0);
+		test.expect(guarded.train_batch(inputs, targets, 0, 10, 0.01f, &short_order) == -1.0f, "a short order was accepted");
+		std::vector<size_t> out_of_range(48);
+		for (size_t i = 0; i < 48; i++)
+		{
+			out_of_range[i] = i;
+		}
+		out_of_range[5] = 48;
+		test.expect(guarded.train_batch(inputs, targets, 0, 10, 0.01f, &out_of_range) == -1.0f, "an out of range order was accepted");
+		test.expect(untouched.layers[0].weights == threaded_network().layers[0].weights, "a refused order moved the weights");
+
+		return test.passed();
+	}
+
 	inline bool parallel()
 	{
 		return testman::run_suite("parallel", {
@@ -391,6 +453,7 @@ namespace parallel
 			{"train_batch_single_sample", train_batch_single_sample},
 			{"train_batch_repeatable", train_batch_repeatable},
 			{"train_batch_validation", train_batch_validation},
+			{"train_batch_order", train_batch_order},
 			{"train_batch_large_model", train_batch_large_model},
 			{"train_batch_xor", train_batch_xor},
 			{"thread_count", thread_count},

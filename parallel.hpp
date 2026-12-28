@@ -108,8 +108,9 @@ namespace neutron
 				// One mini-batch step over the samples [first, first + count): every sample gets a
 				// forward and backward pass, the gradients are averaged over the batch and applied
 				// once. Returns the mean loss before the update, or -1.0f when a sample was refused
-				// (nothing is applied then).
-				float train_batch(const std::vector<std::vector<float>> &inputs, const std::vector<std::vector<float>> &targets, size_t first, size_t count, float learning_rate)
+				// (nothing is applied then). When `order` is given it maps each dataset position to
+				// a sample index, so a shuffled epoch can train without copying the dataset.
+				float train_batch(const std::vector<std::vector<float>> &inputs, const std::vector<std::vector<float>> &targets, size_t first, size_t count, float learning_rate, const std::vector<size_t> *order = nullptr)
 				{
 					if (inputs.size() != targets.size())
 					{
@@ -126,12 +127,29 @@ namespace neutron
 						std::cerr << "train_batch: the batch is empty\n";
 						return -1.0f;
 					}
+					if (order != nullptr)
+					{
+						if (order->size() != inputs.size())
+						{
+							std::cerr << "train_batch: the sample order does not match the dataset\n";
+							return -1.0f;
+						}
+						for (size_t i = 0; i < count; i++)
+						{
+							if ((*order)[first + i] >= inputs.size())
+							{
+								std::cerr << "train_batch: the sample order points outside the dataset\n";
+								return -1.0f;
+							}
+						}
+					}
 
 					losses.assign(count, 0.0f);
 					refused.assign(participants, 0);
 
 					job_inputs = &inputs;
 					job_targets = &targets;
+					job_order = order;
 					job_first = first;
 					job_count = count;
 					job_losses = losses.data();
@@ -216,9 +234,9 @@ namespace neutron
 				}
 
 				// The same over the whole dataset
-				float train_batch(const std::vector<std::vector<float>> &inputs, const std::vector<std::vector<float>> &targets, float learning_rate)
+				float train_batch(const std::vector<std::vector<float>> &inputs, const std::vector<std::vector<float>> &targets, float learning_rate, const std::vector<size_t> *order = nullptr)
 				{
-					return train_batch(inputs, targets, 0, inputs.size(), learning_rate);
+					return train_batch(inputs, targets, 0, inputs.size(), learning_rate, order);
 				}
 
 			private:
@@ -306,7 +324,8 @@ namespace neutron
 					bool first = true;
 					for (size_t index = job_first + id; index < end; index += job_active)
 					{
-						const float loss = net.backpropagate(inputs[index], targets[index], workspace, !first);
+						const size_t sample = job_order != nullptr ? (*job_order)[index] : index;
+						const float loss = net.backpropagate(inputs[sample], targets[sample], workspace, !first);
 						if (!(loss >= 0.0f) || !std::isfinite(loss))
 						{
 							job_refused[id] = 1;
@@ -398,6 +417,7 @@ namespace neutron
 				// workers once they see it move, and not touched again until everyone has finished
 				const std::vector<std::vector<float>> *job_inputs = nullptr;
 				const std::vector<std::vector<float>> *job_targets = nullptr;
+				const std::vector<size_t> *job_order = nullptr;
 				size_t job_first = 0;
 				size_t job_count = 0;
 				unsigned int job_active = 1;

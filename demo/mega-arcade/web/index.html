@@ -1,0 +1,951 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mega Arcade — Arduino Mega inference agent</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #0d1117; color: #e6edf3; font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 24px; border-bottom: 1px solid #21262d; background: #010409; position: sticky; top: 0; z-index: 10; }
+  .brand b { font-size: 16px; letter-spacing: .08em; }
+  .brand span { color: #8b949e; margin-left: 10px; font-size: 12px; }
+  #statusPill { font-size: 12px; padding: 4px 10px; border: 1px solid #30363d; border-radius: 999px; white-space: nowrap; }
+  .pill-on { color: #3fb950; border-color: #238636 !important; }
+  .pill-off { color: #f85149; border-color: #6e2b2b !important; }
+  nav { display: flex; gap: 8px; padding: 14px 24px 0; }
+  button.tab { background: #161b22; color: #8b949e; border: 1px solid #30363d; border-bottom: none; border-radius: 8px 8px 0 0; padding: 8px 16px; font: inherit; cursor: pointer; }
+  button.tab.active { background: #0d1117; color: #e6edf3; border-color: #30363d; font-weight: 600; }
+  main { max-width: 1260px; margin: 0 auto; padding: 16px 24px 48px; border-top: 1px solid #30363d; }
+  section.tab { display: none; }
+  section.tab.active { display: block; }
+  .flex { display: flex; gap: 18px; align-items: flex-start; flex-wrap: wrap; }
+  .grow { flex: 1 1 320px; min-width: 280px; }
+  .side { flex: 0 1 330px; min-width: 280px; }
+  canvas { display: block; border-radius: 10px; box-shadow: 0 0 0 1px #30363d; max-width: 100%; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 13px 15px; margin-bottom: 14px; }
+  .card h2 { font-size: 11px; letter-spacing: .09em; text-transform: uppercase; color: #8b949e; margin: 0 0 8px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
+  .kv .k { color: #8b949e; }
+  .kv .v { text-align: right; }
+  .big { font-size: 26px; font-weight: 700; }
+  .muted { color: #8b949e; }
+  .small { font-size: 12px; }
+  .green { color: #3fb950; } .red { color: #f85149; } .blue { color: #58a6ff; } .orange { color: #fb923c; } .cyan { color: #4cc9f0; }
+  .btn { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px; padding: 7px 12px; font: inherit; cursor: pointer; }
+  .btn:hover:not(:disabled) { border-color: #8b949e; }
+  .btn:disabled { opacity: .45; cursor: default; }
+  .btn.primary { background: #238636; border-color: #2ea043; font-weight: 600; }
+  .btn.orange { background: #7a3c12; border-color: #b45309; }
+  .btnrow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .bar { height: 8px; background: #21262d; border-radius: 4px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0%; transition: width .12s linear; }
+  .bipolar { position: relative; height: 10px; background: #21262d; border-radius: 5px; overflow: hidden; }
+  .bipolar > i { position: absolute; top: 0; height: 100%; width: 0%; }
+  .bipolar > b { position: absolute; left: 50%; top: 0; bottom: 0; width: 1px; background: #484f58; }
+  .probrow { display: grid; grid-template-columns: 18px 1fr 56px; gap: 8px; align-items: center; margin: 4px 0; font-size: 13px; }
+  .probrow .bar { height: 12px; }
+  .probrow.true .lbl { text-decoration: underline; text-decoration-color: #3fb950; text-underline-offset: 3px; }
+  .probrow.pred .lbl { font-weight: 700; }
+  .probrow .pct { text-align: right; color: #8b949e; }
+  .sensbars { display: flex; gap: 4px; align-items: flex-end; height: 44px; margin-top: 6px; }
+  .sensbars div { flex: 1; background: #21262d; border-radius: 3px; position: relative; height: 100%; overflow: hidden; }
+  .sensbars div i { position: absolute; bottom: 0; left: 0; right: 0; background: #4cc9f0; height: 0%; }
+  .wrap { position: relative; }
+  .overlay { position: absolute; inset: 0; display: flex; flex-direction: column; gap: 10px; align-items: center; justify-content: center; background: rgba(1, 4, 9, .62); border-radius: 10px; text-align: center; }
+  .overlay.hidden { display: none; }
+  .overlay .t { font-size: 30px; font-weight: 800; letter-spacing: .04em; }
+  .overlay .t.countdown { font-size: 96px; line-height: 1; color: #e6edf3; }
+  .standings { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 4px 8px; align-items: center; font-size: 13px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  .racec { border: 1px solid #30363d; border-radius: 10px; background: #0b1220; }
+  #footerInfo { color: #484f58; font-size: 11px; margin-top: 26px; }
+  .confwrap { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  .logits { color: #8b949e; font-size: 11px; word-break: break-word; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><b>MEGA ARCADE</b><span>Arduino Mega 2560 · Neutron int8 inference agent</span></div>
+  <div id="statusPill">connecting…</div>
+</header>
+<nav>
+  <button class="tab active" data-tab="race">🏁 Race pilot</button>
+  <button class="tab" data-tab="digits">✏️ Digits</button>
+</nav>
+<main>
+  <!-- ===================== RACE ===================== -->
+  <section class="tab active" id="tab-race">
+    <div class="flex">
+      <div class="grow">
+        <div class="wrap" id="raceWrap">
+          <canvas id="raceCanvas" class="racec" width="900" height="640"></canvas>
+          <div class="overlay hidden" id="raceOverlay">
+            <div class="t" id="overlayTitle"></div>
+            <div class="small muted" id="overlaySub"></div>
+            <button class="btn primary" id="overlayBtn">Race again</button>
+          </div>
+        </div>
+        <div class="card" style="margin-top: 12px">
+          <div class="standings" id="standings"></div>
+          <div class="btnrow">
+            <button class="btn" id="raceReset">↺ Reset race</button>
+            <span class="small muted" style="align-self:center">You: <b>W A S D / arrows</b> · first to 3 laps · the <span class="orange">orange</span> car is the Mega's pilot</span>
+          </div>
+        </div>
+      </div>
+      <div class="side">
+        <div class="card">
+          <h2>Mega inference</h2>
+          <div class="big" id="aiUs">— <span class="small muted">µs</span></div>
+          <div class="kv" style="margin-top:6px">
+            <span class="k">avg</span><span class="v" id="aiAvg">—</span>
+            <span class="k">min / max</span><span class="v" id="aiMinMax">—</span>
+            <span class="k">inferences</span><span class="v" id="aiCalls">0</span>
+          </div>
+          <canvas id="sparkRace" width="290" height="56" style="margin-top:8px;border-radius:6px;box-shadow:0 0 0 1px #21262d"></canvas>
+          <div class="small muted" style="margin-top:4px">last 90 inference times (µs), 16 MHz cycles = µs × 16</div>
+        </div>
+        <div class="card">
+          <h2>Serial round trip</h2>
+          <div class="kv">
+            <span class="k">latest</span><span class="v" id="rttLatest">—</span>
+            <span class="k">avg</span><span class="v" id="rttAvg">—</span>
+          </div>
+          <div class="small muted" style="margin-top:4px">HTTP + USB-serial request→reply, 115200 baud binary frames</div>
+        </div>
+        <div class="card">
+          <h2>Agent outputs</h2>
+          <div class="small muted">steer (Mega → physics)</div>
+          <div class="bipolar" style="margin:4px 0 8px"><b></b><i id="steerBarL" style="right:50%;background:#fb923c"></i><i id="steerBarR" style="left:50%;background:#4cc9f0"></i></div>
+          <div class="small muted">throttle</div>
+          <div class="bar" style="margin:4px 0 8px"><i id="throttleBar" style="background:#3fb950"></i></div>
+          <div class="kv">
+            <span class="k">speed</span><span class="v" id="aiSpeed">—</span>
+            <span class="k">sensors (9 rays + speed)</span><span class="v" id="aiSensorsTxt">—</span>
+          </div>
+          <div class="sensbars" id="sensBars"></div>
+        </div>
+        <div class="card">
+          <h2>Model</h2>
+          <div class="kv small">
+            <span class="k">architecture</span><span class="v" id="raceArch">—</span>
+            <span class="k">int8 weights</span><span class="v" id="raceParams">—</span>
+            <span class="k">MACs / inference</span><span class="v" id="raceMacs">—</span>
+            <span class="k">training</span><span class="v">imitation · pure-pursuit expert</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== DIGITS ===================== -->
+  <section class="tab" id="tab-digits">
+    <div class="flex">
+      <div class="side" style="flex: 0 1 360px">
+        <div class="card">
+          <h2>Draw a digit — guesses live as you draw</h2>
+          <canvas id="digitGrid" width="336" height="336" class="racec" style="cursor:crosshair;touch-action:none"></canvas>
+          <div style="display:flex; gap:12px; margin-top:10px; align-items:center">
+            <canvas id="digitPreview" width="112" height="112" style="box-shadow:0 0 0 1px #30363d; border-radius:8px"></canvas>
+            <div class="small muted">the 14×14 input the Mega actually sees — strokes are cropped, centred and fitted to a 20×20 box, like MNIST</div>
+          </div>
+          <div class="btnrow">
+            <button class="btn" id="btnClear">Clear</button>
+            <button class="btn" id="btnRandom">Random test sample</button>
+          </div>
+          <div class="small muted" style="margin-top:8px" id="sampleInfo">draw with mouse / touch — predictions update automatically</div>
+        </div>
+        <div class="card">
+          <h2>Model</h2>
+          <div class="kv small">
+            <span class="k">architecture</span><span class="v" id="digArch">—</span>
+            <span class="k">int8 weights</span><span class="v" id="digParams">—</span>
+            <span class="k">MACs / inference</span><span class="v" id="digMacs">—</span>
+            <span class="k">training data</span><span class="v">MNIST 14×14 · 16k raw + 16k drawn-style</span>
+          </div>
+        </div>
+      </div>
+      <div class="grow">
+        <div class="flex">
+          <div class="grow">
+            <div class="card">
+              <h2>Prediction (from the Mega's 10 logits)</h2>
+              <div class="big"><span id="predDigit">–</span> <span class="small muted">· confidence <span id="predConf">–</span></span></div>
+              <div class="small" style="margin:4px 0 10px" id="trueInfo"></div>
+              <div id="probBars"></div>
+            </div>
+          </div>
+          <div class="side">
+            <div class="card">
+              <h2>Mega stats</h2>
+              <div class="kv">
+                <span class="k">inference</span><span class="v" id="digUs">—</span>
+                <span class="k">round trip</span><span class="v" id="digRtt">—</span>
+              </div>
+              <div class="logits" id="digLogits">raw logits: —</div>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Batch — run the held-out test set on the Mega</h2>
+          <div class="btnrow">
+            <button class="btn primary" id="btnBatch200">Run 200 samples on Mega</button>
+            <button class="btn" id="btnBatchAll">Run all 1000</button>
+            <span class="small muted" id="batchStatus" style="align-self:center"></span>
+          </div>
+          <div id="batchResults" style="margin-top:10px"></div>
+        </div>
+        <div class="card">
+          <h2>On-Mega training benchmark</h2>
+          <div class="btnrow">
+            <button class="btn orange" id="btnBench">Run 12-sample float SGD benchmark on Mega</button>
+            <span class="small muted" style="align-self:center">tiny 8×8→8→10 net, 610 params, soft-float backprop</span>
+          </div>
+          <div id="benchResults" style="margin-top:10px" class="small"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div id="footerInfo">connecting to bridge…</div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const fmt = (v, d = 2) => (v === null || v === undefined || Number.isNaN(v)) ? "—" : Number(v).toFixed(d);
+async function fetchJSON(url, opts) {
+  const res = await fetch(url, opts);
+  let body = null;
+  try { body = await res.json(); } catch (e) { /* ignore */ }
+  if (!res.ok) throw new Error((body && body.error) || ("HTTP " + res.status));
+  return body;
+}
+
+/* ============================ tabs & status ============================ */
+let activeTab = "race";
+document.querySelectorAll("button.tab").forEach((b) => {
+  b.addEventListener("click", () => {
+    activeTab = b.dataset.tab;
+    document.querySelectorAll("button.tab").forEach((x) => x.classList.toggle("active", x === b));
+    document.querySelectorAll("section.tab").forEach((s) => s.classList.toggle("active", s.id === "tab-" + activeTab));
+  });
+});
+
+let STATUS = null, TRACK = null, TEST_COUNT = 1000;
+async function refreshStatus() {
+  try {
+    const s = await fetchJSON("/api/status");
+    STATUS = s;
+    TEST_COUNT = s.test_count || 1000;
+    const pill = $("statusPill");
+    if (s.connected) {
+      pill.textContent = "● online · " + (s.version || "mega") + " · free RAM " + ((s.info && s.info.free_ram) || "?") + " B";
+      pill.className = "pill-on";
+      $("footerInfo").textContent =
+        "Arduino Mega 2560 · " + (s.version || "") +
+        " · requests served: " + s.requests + " · race " + s.stats.race.arch.join("-") + " · digits " + s.stats.digits.arch.join("-") +
+        " · int8 activations calibrated per layer";
+    } else {
+      pill.textContent = "● offline · " + (s.error || "no Mega");
+      pill.className = "pill-off";
+      $("footerInfo").textContent = "Mega not reachable: " + (s.error || "unknown error");
+    }
+    const r = s.stats.race, d = s.stats.digits;
+    $("raceArch").textContent = r.arch.join("-") + " relu/relu/linear";
+    $("raceParams").textContent = r.params + " codes · " + r.biases + " fp32 biases (" + (r.params + r.biases * 4) + " B flash)";
+    $("raceMacs").textContent = r.macs;
+    $("digArch").textContent = d.arch.join("-") + " relu/linear";
+    $("digParams").textContent = d.params + " codes · " + d.biases + " fp32 biases (" + (d.params + d.biases * 4) + " B flash)";
+    $("digMacs").textContent = d.macs;
+  } catch (e) {
+    $("statusPill").textContent = "● bridge unreachable";
+    $("statusPill").className = "pill-off";
+  }
+}
+refreshStatus();
+setInterval(refreshStatus, 5000);
+
+function drawSpark(canvas, values, color, unit) {
+  const c = canvas.getContext("2d"), W = canvas.width, H = canvas.height;
+  c.clearRect(0, 0, W, H);
+  c.fillStyle = "#0b1220"; c.fillRect(0, 0, W, H);
+  if (!values.length) return;
+  let lo = Math.min(...values), hi = Math.max(...values);
+  if (hi - lo < 1e-6) { lo -= 1; hi += 1; }
+  const pad = (hi - lo) * 0.15; lo -= pad; hi += pad;
+  const x = (i) => values.length === 1 ? W / 2 : 4 + i * (W - 8) / (values.length - 1);
+  const y = (v) => H - 4 - (v - lo) * (H - 8) / (hi - lo);
+  c.strokeStyle = "#21262d"; c.lineWidth = 1;
+  c.beginPath(); c.moveTo(0, H / 2); c.lineTo(W, H / 2); c.stroke();
+  c.strokeStyle = color; c.lineWidth = 1.5; c.beginPath();
+  values.forEach((v, i) => { if (i === 0) c.moveTo(x(i), y(v)); else c.lineTo(x(i), y(v)); });
+  c.stroke();
+  const lv = values[values.length - 1];
+  c.fillStyle = color; c.beginPath(); c.arc(x(values.length - 1), y(lv), 2.5, 0, Math.PI * 2); c.fill();
+  c.fillStyle = "#8b949e"; c.font = "10px monospace";
+  c.fillText(Math.round(hi) + unit, 4, 11);
+  c.fillText(Math.round(lo) + unit, 4, H - 4);
+}
+
+/* ============================ DIGITS ============================ */
+// Freehand drawing on a 336x336 canvas. Before inference the strokes are cropped
+// to their ink bbox and fitted (bilinear, centred) into a 20x20 box of a 28x28
+// buffer, then 2x2 average pooled to 14x14 - the same normalisation MNIST uses.
+const DG = {
+  N: 14, size: 336, preview: 112, stroke: 22,
+  mode: "draw", sample: null, sampleIdx: -1, pixels: null,
+  busy: false, pending: false, timer: null, seq: 0,
+};
+const dgCanvas = $("digitGrid"), dgCtx = dgCanvas.getContext("2d", { willReadFrequently: true });
+const dpCanvas = $("digitPreview"), dpCtx = dpCanvas.getContext("2d");
+
+function clearDrawCanvas() {
+  dgCtx.fillStyle = "#000000"; dgCtx.fillRect(0, 0, DG.size, DG.size); // pure black = MNIST background
+}
+function drawPreview(pixels) {
+  dpCtx.fillStyle = "#0b1220"; dpCtx.fillRect(0, 0, DG.preview, DG.preview);
+  if (!pixels) return;
+  const off = document.createElement("canvas"); off.width = 14; off.height = 14;
+  const oc = off.getContext("2d"), img = oc.createImageData(14, 14);
+  for (let i = 0; i < 196; i++) {
+    const v = Math.max(0, Math.min(127, pixels[i])) / 127;
+    img.data[i * 4] = Math.round(13 + v * 232);
+    img.data[i * 4 + 1] = Math.round(17 + v * 232);
+    img.data[i * 4 + 2] = Math.round(28 + v * 225);
+    img.data[i * 4 + 3] = 255;
+  }
+  oc.putImageData(img, 0, 0);
+  dpCtx.imageSmoothingEnabled = false; // show the real 14x14 cells
+  dpCtx.drawImage(off, 0, 0, DG.preview, DG.preview);
+}
+function preprocessInk() {
+  const W = DG.size, d = dgCtx.getImageData(0, 0, W, W).data;
+  let x0 = W, y0 = W, x1 = -1, y1 = -1;
+  for (let y = 0; y < W; y++) {
+    for (let x = 0; x < W; x++) {
+      if (d[(y * W + x) * 4] > 40) {
+        if (x < x0) x0 = x; if (x > x1) x1 = x;
+        if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < 0) return null;
+  const pad = DG.stroke * 0.5 + 2; // keep half a stroke of margin so width scales with the glyph
+  x0 = Math.max(0, x0 - pad); y0 = Math.max(0, y0 - pad);
+  x1 = Math.min(W - 1, x1 + pad); y1 = Math.min(W - 1, y1 + pad);
+  const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+  const tmp = document.createElement("canvas"); tmp.width = 28; tmp.height = 28;
+  const t = tmp.getContext("2d", { willReadFrequently: true });
+  t.fillStyle = "#000"; t.fillRect(0, 0, 28, 28);
+  t.imageSmoothingEnabled = true; t.imageSmoothingQuality = "high";
+  const scale = 20 / Math.max(bw, bh);
+  const dw = bw * scale, dh = bh * scale;
+  t.drawImage(dgCanvas, x0, y0, bw, bh, (28 - dw) / 2, (28 - dh) / 2, dw, dh);
+  const d28 = t.getImageData(0, 0, 28, 28).data;
+  const px = new Array(196);
+  for (let r = 0; r < 14; r++) {
+    for (let c = 0; c < 14; c++) {
+      const i = ((2 * r) * 28 + 2 * c) * 4;
+      const sum = d28[i] + d28[i + 4] + d28[i + 28 * 4] + d28[i + 28 * 4 + 4];
+      px[r * 14 + c] = Math.max(0, Math.min(127, Math.round(sum / 4 / 255 * 127)));
+    }
+  }
+  return px;
+}
+function dgPos(ev) {
+  const rect = dgCanvas.getBoundingClientRect();
+  return [(ev.clientX - rect.left) * (DG.size / rect.width), (ev.clientY - rect.top) * (DG.size / rect.height)];
+}
+let dgDrawing = false, dgLast = null;
+dgCanvas.addEventListener("contextmenu", (e) => e.preventDefault());
+dgCanvas.addEventListener("pointerdown", (ev) => {
+  ev.preventDefault();
+  dgCanvas.setPointerCapture(ev.pointerId);
+  if (DG.mode === "sample") {
+    // start drawing: leave sample mode and clear the old sample preview
+    DG.mode = "draw"; DG.sample = null; DG.sampleIdx = -1; DG.pixels = null;
+    clearDrawCanvas();
+    $("sampleInfo").textContent = "live drawing";
+  }
+  dgDrawing = true;
+  const [x, y] = dgPos(ev); dgLast = [x, y];
+  dgCtx.fillStyle = "#ffffff";
+  dgCtx.beginPath(); dgCtx.arc(x, y, DG.stroke / 2, 0, Math.PI * 2); dgCtx.fill();
+  scheduleLive(110);
+});
+dgCanvas.addEventListener("pointermove", (ev) => {
+  if (!dgDrawing) return;
+  const [x, y] = dgPos(ev);
+  dgCtx.strokeStyle = "#ffffff"; dgCtx.lineWidth = DG.stroke;
+  dgCtx.lineCap = "round"; dgCtx.lineJoin = "round";
+  dgCtx.beginPath(); dgCtx.moveTo(dgLast[0], dgLast[1]); dgCtx.lineTo(x, y); dgCtx.stroke();
+  dgLast = [x, y];
+  scheduleLive(110);
+});
+function dgEnd() {
+  if (!dgDrawing) return;
+  dgDrawing = false;
+  clearTimeout(DG.timer); DG.timer = null;
+  scheduleLive(40);
+}
+dgCanvas.addEventListener("pointerup", dgEnd);
+dgCanvas.addEventListener("pointercancel", dgEnd);
+window.addEventListener("pointerup", dgEnd);
+
+function setupProbBars() {
+  const host = $("probBars");
+  host.innerHTML = "";
+  for (let k = 0; k < 10; k++) {
+    const row = document.createElement("div");
+    row.className = "probrow"; row.id = "probrow" + k;
+    row.innerHTML = '<span class="lbl">' + k + '</span><div class="bar"><i style="background:#58a6ff"></i></div><span class="pct" id="pct' + k + '">–</span>';
+    host.appendChild(row);
+  }
+}
+function showPrediction(res, sampleLabel) {
+  $("predDigit").textContent = res.pred;
+  const topProb = res.probs[res.pred];
+  $("predConf").innerHTML = (topProb * 100).toFixed(1) + "%" +
+    (topProb < 0.5 ? ' <span class="orange">· unsure</span>' : "");
+  res.probs.forEach((p, k) => {
+    const row = $("probrow" + k);
+    row.classList.toggle("pred", k === res.pred);
+    row.classList.toggle("true", sampleLabel !== null && k === sampleLabel);
+    row.querySelector(".bar i").style.width = Math.max(1, p * 100) + "%";
+    row.querySelector(".bar i").style.background = k === res.pred ? "#58a6ff" : "#30475e";
+    $("pct" + k).textContent = (p * 100).toFixed(1) + "%";
+  });
+  if (sampleLabel !== null) {
+    $("trueInfo").innerHTML = "true label <b>" + sampleLabel + "</b> — " +
+      (sampleLabel === res.pred ? "<span class='green'>✓ correct</span>" : "<span class='red'>✗ wrong</span>");
+  } else {
+    $("trueInfo").textContent = "custom drawing — no ground truth";
+  }
+  $("digUs").textContent = res.us + " µs · " + Math.round(res.us * 16).toLocaleString() + " cycles";
+  $("digRtt").textContent = res.roundtrip_ms.toFixed(2) + " ms";
+  $("digLogits").textContent = "raw logits: " + res.logits.map((v) => v.toFixed(2)).join("  ");
+}
+
+function showIdle(msg) {
+  DG.seq++;
+  $("predDigit").textContent = "–";
+  $("predConf").textContent = "–";
+  $("trueInfo").innerHTML = msg || "<span class='muted'>draw a digit — the Mega predicts live while you draw</span>";
+  for (let k = 0; k < 10; k++) {
+    $("probrow" + k).classList.remove("pred", "true");
+    $("probrow" + k).querySelector(".bar i").style.width = "0%";
+    $("pct" + k).textContent = "–";
+  }
+  $("digUs").textContent = "—"; $("digRtt").textContent = "—";
+  $("digLogits").textContent = "raw logits: —";
+}
+
+// Throttled live inference: at most one request per ~110 ms while drawing,
+// and only one request in flight at a time (a pending flag re-runs the newest).
+function scheduleLive(delay) {
+  if (DG.timer) return;
+  DG.timer = setTimeout(() => { DG.timer = null; runLive(); }, delay);
+}
+async function runLive() {
+  if (DG.busy) { DG.pending = true; return; }
+  let pixels;
+  if (DG.mode === "sample" && DG.pixels) {
+    pixels = DG.pixels;
+  } else {
+    pixels = preprocessInk();
+    drawPreview(pixels);
+  }
+  if (!pixels || pixels.filter((v) => v > 4).length < 2) { showIdle(); return; }
+  DG.busy = true;
+  const seq = ++DG.seq;
+  try {
+    const res = await fetchJSON("/api/digits/predict", { method: "POST", body: JSON.stringify({ pixels }) });
+    if (seq === DG.seq) {
+      const lbl = (DG.mode === "sample" && DG.sample) ? DG.sample.label : null;
+      showPrediction(res, lbl);
+    }
+  } catch (e) {
+    if (seq === DG.seq) $("trueInfo").innerHTML = "<span class='red'>classify failed: " + e.message + "</span>";
+  }
+  DG.busy = false;
+  if (DG.pending) { DG.pending = false; runLive(); }
+}
+
+$("btnClear").addEventListener("click", () => {
+  DG.mode = "draw"; DG.sample = null; DG.sampleIdx = -1; DG.pixels = null;
+  clearTimeout(DG.timer); DG.timer = null;
+  clearDrawCanvas();
+  drawPreview(null);
+  $("sampleInfo").textContent = "live drawing";
+  showIdle();
+});
+$("btnRandom").addEventListener("click", async () => {
+  try {
+    const idx = Math.floor(Math.random() * TEST_COUNT);
+    const sample = await fetchJSON("/api/digits/sample?index=" + idx);
+    DG.mode = "sample"; DG.sample = sample; DG.sampleIdx = idx; DG.pixels = sample.pixels;
+    clearDrawCanvas();
+    drawPreview(sample.pixels);
+    $("sampleInfo").textContent = "test sample #" + idx + " · true label " + sample.label + " · draw to switch back";
+    clearTimeout(DG.timer); DG.timer = null;
+    DG.seq++;
+    scheduleLive(0);
+  } catch (e) { $("sampleInfo").textContent = "sample fetch failed: " + e.message; }
+});
+
+function drawConfusion(canvas, conf) {
+  const c = canvas.getContext("2d"), W = canvas.width, H = canvas.height;
+  const margin = 24, cell = Math.min((W - margin) / 10, (H - margin) / 10);
+  c.clearRect(0, 0, W, H);
+  c.fillStyle = "#0b1220"; c.fillRect(0, 0, W, H);
+  let maxDiag = 1;
+  for (let i = 0; i < 10; i++) maxDiag = Math.max(maxDiag, conf[i][i]);
+  c.font = "10px monospace"; c.textAlign = "center"; c.textBaseline = "middle";
+  for (let i = 0; i < 10; i++) {
+    c.fillStyle = "#8b949e";
+    c.fillText(i, margin - 10, margin + i * cell + cell / 2);
+    c.fillText(i, margin + i * cell + cell / 2, margin - 10);
+  }
+  for (let r = 0; r < 10; r++) {
+    for (let k = 0; k < 10; k++) {
+      const v = conf[r][k];
+      const a = v === 0 ? 0 : 0.12 + 0.85 * Math.sqrt(v / maxDiag);
+      c.fillStyle = r === k ? "rgba(63,185,80," + a + ")" : "rgba(248,81,73," + a + ")";
+      const x = margin + k * cell, y = margin + r * cell;
+      c.fillRect(x + 1, y + 1, cell - 2, cell - 2);
+      if (v > 0) {
+        c.fillStyle = a > 0.55 ? "#0d1117" : "#e6edf3";
+        c.fillText(v, x + cell / 2, y + cell / 2);
+      }
+    }
+  }
+  c.fillStyle = "#8b949e"; c.textAlign = "left";
+  c.fillText("predicted →", margin, H - 4);
+}
+
+async function runBatch(count, btn) {
+  btn.disabled = true;
+    const buttons = [$("btnBatch200"), $("btnBatchAll")];
+  buttons.forEach((b) => (b.disabled = true));
+  $("batchStatus").textContent = "Mega is classifying " + count + " samples… (~" + Math.round(count * 0.042) + " s)";
+  $("batchResults").innerHTML = "";
+  try {
+    const r = await fetchJSON("/api/digits/batch", { method: "POST", body: JSON.stringify({ count }) });
+    $("batchStatus").textContent = "done";
+    $("batchResults").innerHTML =
+      "<div class='big green'>" + r.accuracy.toFixed(1) + "% <span class='small muted'>(" + r.correct + "/" + r.count + " correct on Mega)</span></div>" +
+      "<div class='confwrap' style='margin-top:10px'>" +
+        "<div class='card' style='flex:1;min-width:220px;margin:0'>" +
+          "<h2>Mega inference time (µs)</h2>" +
+          "<div class='kv small'>" +
+            "<span class='k'>min</span><span class='v'>" + r.us.min + "</span>" +
+            "<span class='k'>avg</span><span class='v'>" + fmt(r.us.avg, 1) + "</span>" +
+            "<span class='k'>median</span><span class='v'>" + r.us.median + "</span>" +
+            "<span class='k'>p95</span><span class='v'>" + r.us.p95 + "</span>" +
+            "<span class='k'>max</span><span class='v'>" + r.us.max + "</span>" +
+            "<span class='k'>cycles (avg)</span><span class='v'>" + Math.round(r.us.avg * 16).toLocaleString() + "</span>" +
+          "</div>" +
+        "</div>" +
+        "<div class='card' style='flex:1;min-width:220px;margin:0'>" +
+          "<h2>Round trip & wall time</h2>" +
+          "<div class='kv small'>" +
+            "<span class='k'>serial rt avg</span><span class='v'>" + fmt(r.rtt_ms.avg, 2) + " ms</span>" +
+            "<span class='k'>serial rt min / max</span><span class='v'>" + fmt(r.rtt_ms.min, 2) + " / " + fmt(r.rtt_ms.max, 2) + " ms</span>" +
+            "<span class='k'>total wall</span><span class='v'>" + (r.wall_ms / 1000).toFixed(1) + " s</span>" +
+            "<span class='k'>throughput</span><span class='v'>" + (r.count / (r.wall_ms / 1000)).toFixed(1) + " samples/s</span>" +
+          "</div>" +
+        "</div>" +
+        "<div class='card' style='margin:0'>" +
+          "<h2>Confusion matrix (rows = true, cols = predicted)</h2>" +
+          "<canvas id='confCanvas' width='280' height='262' style='border-radius:6px;box-shadow:0 0 0 1px #21262d'></canvas>" +
+        "</div>" +
+      "</div>";
+    drawConfusion($("confCanvas"), r.confusion);
+  } catch (e) {
+    $("batchStatus").innerHTML = "<span class='red'>failed: " + e.message + "</span>";
+  }
+  buttons.forEach((b) => (b.disabled = false));
+  btn.disabled = false;
+}
+$("btnBatch200").addEventListener("click", (ev) => runBatch(200, ev.target));
+$("btnBatchAll").addEventListener("click", (ev) => runBatch(1000, ev.target));
+
+$("btnBench").addEventListener("click", async () => {
+  const btn = $("btnBench"); btn.disabled = true;
+  $("benchResults").innerHTML = "<span class='muted'>Mega is running float SGD backprop…</span>";
+  try {
+    const d = await fetchJSON("/api/bench/train", { method: "POST", body: "{}" });
+    const stats = STATUS ? STATUS.stats : null;
+    const stepUs = Number(d.step_us || 0);
+    const steps = Number((d.steps || "0").split(" ")[0]);
+    const samples = Number((d.samples || "0").split(" ")[0]);
+    const epochs = Number((d.epochs || "1").split(" ")[0]);
+    const realParams = stats ? stats.digits.params + stats.digits.biases : 9946;
+    const tinyParams = 610;
+    const estStepMs = (stepUs / 1000) * (realParams / tinyParams);
+    const estEpochMin = estStepMs * 8000 / 60000;
+    const est200H = estEpochMin * 200 / 60;
+    const pc = (STATUS && STATUS.pc && STATUS.pc.digits) || { seconds: 19.4, samples: 8000, epochs: 200 };
+    $("benchResults").innerHTML =
+      "<div class='kv'>" +
+        "<span class='k'>on-Mega net</span><span class='v'>8×8→8→10 floats, " + tinyParams + " params</span>" +
+        "<span class='k'>samples × epochs</span><span class='v'>" + samples + " × " + epochs + " = " + steps + " SGD steps</span>" +
+        "<span class='k'>accuracy on the 12 digits</span><span class='v'>" + d.acc_before + " → <b class='green'>" + d.acc_after + "</b></span>" +
+        "<span class='k'>µs per step (avg)</span><span class='v'>" + stepUs.toLocaleString() + " µs</span>" +
+        "<span class='k'>total benchmark time</span><span class='v'>" + d.total_ms + " ms</span>" +
+        "<span class='k'>free RAM after</span><span class='v'>" + d.free_ram + " B</span>" +
+      "</div>" +
+      "<div style='margin-top:10px;padding-top:8px;border-top:1px solid #21262d'>" +
+        "<b>Projection for the real " + (stats ? stats.digits.arch.join("-") : "196-48-10") + " model (" + realParams + " params):</b><br>" +
+        "<span class='muted'>scaled by param ratio (" + (realParams / tinyParams).toFixed(1) + "×): ~" + estStepMs.toFixed(0) + " ms/sample → " +
+        "~" + estEpochMin.toFixed(1) + " min per epoch (8000 samples) → ~" + est200H.toFixed(1) + " h for " + pc.epochs + " epochs</span><br>" +
+        "<span class='green'>PC (Neutron CLI, " + pc.threads + " threads, batch " + pc.batch + "): " + pc.seconds + " s total</span>" +
+      "</div>";
+  } catch (e) {
+    $("benchResults").innerHTML = "<span class='red'>benchmark failed: " + e.message + "</span>";
+  }
+  btn.disabled = false;
+});
+
+setupProbBars();
+
+/* ============================ RACE ============================ */
+const race = {
+  ready: false, grid: null, gx: 0, gy: 0, cell: 4, hw: 52, center: [],
+  ai: null, player: null, state: "idle", finishLaps: 3,
+  steerTarget: 0, playerSteer: 0, keys: new Set(),
+  aiUs: [], aiUsSum: 0, aiUsMin: Infinity, aiUsMax: 0, calls: 0,
+  rtt: [], rttSum: 0, aiSteer: 0, aiThrottle: 0, lastSensors: null, lastRays: null,
+  busy: false, raf: 0,
+};
+
+for (let i = 0; i < 9; i++) {
+  const d = document.createElement("div");
+  d.innerHTML = "<i></i>";
+  $("sensBars").appendChild(d);
+}
+
+function insideTrack(x, y) {
+  const gx = Math.floor(x / race.cell), gy = Math.floor(y / race.cell);
+  if (gx < 0 || gy < 0 || gx >= race.gx || gy >= race.gy) return false;
+  return race.grid[gy * race.gx + gx] !== 0;
+}
+function buildRaceGrid(center, hw, cell, W, H) {
+  const gx = Math.floor(W / cell), gy = Math.floor(H / cell);
+  const grid = new Uint8Array(gx * gy);
+  const r2 = hw * hw;
+  for (const [cx, cy] of center) {
+    const x0 = Math.max(0, Math.floor((cx - hw) / cell)), x1 = Math.min(gx - 1, Math.floor((cx + hw) / cell));
+    const y0 = Math.max(0, Math.floor((cy - hw) / cell)), y1 = Math.min(gy - 1, Math.floor((cy + hw) / cell));
+    for (let j = y0; j <= y1; j++) {
+      const py = (j + 0.5) * cell - cy;
+      for (let i = x0; i <= x1; i++) {
+        const px = (i + 0.5) * cell - cx;
+        if (px * px + py * py <= r2) grid[j * gx + i] = 1;
+      }
+    }
+  }
+  return { grid, gx, gy };
+}
+function rayDist(x, y, ang) {
+  const dx = Math.cos(ang), dy = Math.sin(ang);
+  let t = 6, last = 0;
+  while (t <= TRACK.ray_range) {
+    if (!insideTrack(x + dx * t, y + dy * t)) return last;
+    last = t; t += TRACK.ray_step;
+  }
+  return TRACK.ray_range;
+}
+
+class Car {
+  constructor(x, y, h, v) {
+    this.x = x; this.y = y; this.h = h; this.v = v;
+    this.idx = 0; this.progress = 0; this.laps = 0;
+    this.offtrack = 0; this.frames = 0;
+    const c = TRACK.center;
+    let best = 1e18, bi = 0;
+    for (let i = 0; i < c.length; i++) {
+      const d = (c[i][0] - x) ** 2 + (c[i][1] - y) ** 2;
+      if (d < best) { best = d; bi = i; }
+    }
+    this.idx = bi;
+  }
+  updateProgress() {
+    const c = TRACK.center, n = c.length;
+    let best = 1e18, bi = this.idx;
+    for (let off = -8; off <= 8; off++) {
+      const i = (this.idx + off + n) % n;
+      const dx = c[i][0] - this.x, dy = c[i][1] - this.y;
+      const d = dx * dx + dy * dy;
+      if (d < best) { best = d; bi = i; }
+    }
+    let delta = bi - this.idx;
+    if (delta > n / 2) delta -= n; else if (delta < -n / 2) delta += n;
+    this.idx = bi;
+    const before = Math.floor(this.progress);
+    this.progress += delta / n;
+    const after = Math.floor(this.progress);
+    if (after > before) this.laps = Math.max(this.laps, after);
+  }
+  step(steer, throttle) {
+    const P = TRACK.physics;
+    steer = Math.max(-1, Math.min(1, steer));
+    throttle = Math.max(-1, Math.min(1, throttle));
+    this.v += (throttle * P.accel - P.drag * this.v) * P.dt;
+    if (this.v < 0) this.v = 0;
+    if (this.v > P.max_speed) this.v = P.max_speed;
+    const authority = Math.min(1, this.v / P.v_turn);
+    this.h += steer * P.turn_rate * P.dt * authority;
+    this.x += Math.cos(this.h) * this.v * P.dt;
+    this.y += Math.sin(this.h) * this.v * P.dt;
+    const on = insideTrack(this.x, this.y);
+    if (!on) { this.v *= P.offtrack_friction; this.offtrack++; }
+    this.frames++;
+    this.updateProgress();
+    return on;
+  }
+  sensors() {
+    const vals = [];
+    for (const deg of TRACK.ray_angles) vals.push(rayDist(this.x, this.y, this.h + deg * Math.PI / 180) / TRACK.ray_range);
+    vals.push(Math.min(1, this.v / TRACK.physics.vmax_norm));
+    return vals;
+  }
+}
+
+function startFromCenter(idx, offset) {
+  const c = TRACK.center, n = c.length;
+  const p = c[idx % n], q = c[(idx + 1) % n];
+  const h = Math.atan2(q[1] - p[1], q[0] - p[0]);
+  const nx = -Math.sin(h), ny = Math.cos(h);
+  return new Car(p[0] + nx * offset, p[1] + ny * offset, h, 0);
+}
+
+function initRace() {
+  if (race.countdownTimer) { clearInterval(race.countdownTimer); race.countdownTimer = 0; }
+  race.ai = startFromCenter(0, -20);
+  race.player = startFromCenter(0, 20);
+  race.state = "countdown";
+  race.goFlashUntil = 0;
+  race.playerSteer = 0; race.aiSteer = 0; race.aiThrottle = 0;
+  race.lastRays = null; race.lastSensors = null;
+  startCountdown();
+  drawRace();
+  updateRaceUI();
+}
+
+// Two-second countdown at the start: "2" (0-1 s), "1" (1-2 s), then GO!.
+// The cars and the Mega pilot stay frozen until the race state flips to "racing".
+function startCountdown() {
+  const overlay = $("raceOverlay");
+  overlay.classList.remove("hidden");
+  $("overlayBtn").style.display = "none";
+  $("overlaySub").textContent = "first to " + race.finishLaps + " laps · get ready";
+  $("overlayTitle").className = "t countdown";
+  let n = 2;
+  $("overlayTitle").textContent = n;
+  race.countdownTimer = setInterval(() => {
+    n--;
+    if (n > 0) {
+      $("overlayTitle").textContent = n;
+    } else {
+      clearInterval(race.countdownTimer); race.countdownTimer = 0;
+      overlay.classList.add("hidden");
+      $("overlayBtn").style.display = "";
+      race.goFlashUntil = performance.now() + 700;
+      race.state = "racing";
+      drawRace();
+    }
+  }, 1000);
+}
+$("raceReset").addEventListener("click", initRace);
+$("overlayBtn").addEventListener("click", initRace);
+
+window.addEventListener("keydown", (e) => {
+  if (activeTab !== "race") return;
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space"].includes(e.code)) e.preventDefault();
+  race.keys.add(e.code);
+});
+window.addEventListener("keyup", (e) => race.keys.delete(e.code));
+window.addEventListener("blur", () => race.keys.clear());
+
+const raceCanvas = $("raceCanvas"), rctx = raceCanvas.getContext("2d");
+
+function drawRace() {
+  if (!race.ready) return;
+  const W = TRACK.world[0], H = TRACK.world[1], hw = TRACK.half_width, c = TRACK.center;
+  rctx.clearRect(0, 0, W, H);
+  rctx.fillStyle = "#0b1220"; rctx.fillRect(0, 0, W, H);
+
+  // road = thick stroked centreline
+  rctx.lineJoin = "round"; rctx.lineCap = "round";
+  rctx.beginPath();
+  c.forEach((p, i) => (i === 0 ? rctx.moveTo(p[0], p[1]) : rctx.lineTo(p[0], p[1])));
+  rctx.closePath();
+  rctx.strokeStyle = "#39424e"; rctx.lineWidth = 2 * hw + 6; rctx.stroke();
+  rctx.strokeStyle = "#222833"; rctx.lineWidth = 2 * hw; rctx.stroke();
+  rctx.setLineDash([10, 14]); rctx.strokeStyle = "rgba(230,237,243,0.16)"; rctx.lineWidth = 2; rctx.stroke();
+  rctx.setLineDash([]);
+
+  // start/finish stripe at centerline[0]
+  const p0 = c[0], p1 = c[1];
+  const h0 = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]);
+  const n0x = -Math.sin(h0), n0y = Math.cos(h0);
+  for (let s = -hw, k = 0; s < hw; s += 8, k++) {
+    rctx.fillStyle = k % 2 ? "#e6edf3" : "#30363d";
+    rctx.fillRect(p0[0] + n0x * s - Math.cos(h0) * 4, p0[1] + n0y * s - Math.sin(h0) * 4, 8, 8);
+  }
+
+  // AI sensor rays
+  if (race.lastRays && race.ai) {
+    rctx.strokeStyle = "rgba(76,201,240,0.35)"; rctx.lineWidth = 1.5;
+    for (const [ang, dist] of race.lastRays) {
+      rctx.beginPath(); rctx.moveTo(race.ai.x, race.ai.y);
+      rctx.lineTo(race.ai.x + Math.cos(race.ai.h + ang) * dist, race.ai.y + Math.sin(race.ai.h + ang) * dist);
+      rctx.stroke();
+    }
+  }
+
+  drawCar(race.player, "#3fb950", "#0b3d1e", "YOU");
+  drawCar(race.ai, "#fb923c", "#5a2c08", "MEGA");
+
+  // brief GO! flash right after the countdown ends
+  if (race.goFlashUntil && performance.now() < race.goFlashUntil) {
+    rctx.save();
+    rctx.font = "bold 76px monospace";
+    rctx.textAlign = "center"; rctx.textBaseline = "middle";
+    rctx.fillStyle = "rgba(63,185,80,0.92)";
+    rctx.fillText("GO!", W / 2, H / 2);
+    rctx.restore();
+  }
+}
+
+function drawCar(car, color, dark, tag) {
+  rctx.save();
+  rctx.translate(car.x, car.y);
+  rctx.rotate(car.h);
+  rctx.fillStyle = dark;
+  rctx.beginPath(); rctx.roundRect(-13, -8, 28, 16, 5); rctx.fill();
+  rctx.fillStyle = color;
+  rctx.beginPath(); rctx.roundRect(-11, -6.5, 24, 13, 4); rctx.fill();
+  // windshield + nose
+  rctx.fillStyle = "rgba(13,17,23,0.55)";
+  rctx.beginPath(); rctx.roundRect(1, -4.5, 6, 9, 2); rctx.fill();
+  rctx.fillStyle = "rgba(255,255,255,0.65)";
+  rctx.fillRect(10, -4, 2, 8);
+  // wheel hints
+  rctx.fillStyle = "#0d1117";
+  rctx.fillRect(-9, -9, 5, 2.5); rctx.fillRect(-9, 6.5, 5, 2.5);
+  rctx.fillRect(5, -9, 5, 2.5); rctx.fillRect(5, 6.5, 5, 2.5);
+  rctx.restore();
+  // tag
+  rctx.save();
+  rctx.font = "bold 10px monospace"; rctx.textAlign = "center";
+  rctx.fillStyle = color;
+  rctx.fillText(tag, car.x, car.y - 15);
+  rctx.restore();
+}
+
+function updateRaceUI() {
+  $("aiUs").innerHTML = (race.aiUs.length ? race.aiUs[race.aiUs.length - 1] : "—") + ' <span class="small muted">µs</span>';
+  const n = race.aiUs.length;
+  if (n) {
+    $("aiAvg").textContent = fmt(race.aiUsSum / n, 0) + " µs";
+    $("aiMinMax").textContent = race.aiUsMin + " / " + race.aiUsMax + " µs";
+  }
+  $("aiCalls").textContent = race.calls;
+  $("rttLatest").textContent = race.rtt.length ? fmt(race.rtt[race.rtt.length - 1], 2) + " ms" : "—";
+  $("rttAvg").textContent = race.rtt.length ? fmt(race.rttSum / race.rtt.length, 2) + " ms" : "—";
+  $("aiSpeed").textContent = race.ai ? Math.round(race.ai.v) + " px/s" : "—";
+  const st = Math.max(-1, Math.min(1, race.aiSteer));
+  $("steerBarL").style.width = (st < 0 ? -st * 50 : 0) + "%";
+  $("steerBarR").style.width = (st > 0 ? st * 50 : 0) + "%";
+  $("throttleBar").style.width = Math.max(0, Math.min(1, race.aiThrottle)) * 100 + "%";
+  if (race.lastSensors) {
+    $("aiSensorsTxt").textContent = race.lastSensors.slice(0, 9).map((v) => v.toFixed(2)).join(" ") + " · v=" + race.lastSensors[9].toFixed(2);
+    document.querySelectorAll("#sensBars div i").forEach((el, i) => { el.style.height = Math.round(race.lastSensors[i] * 100) + "%"; });
+  }
+  drawSpark($("sparkRace"), race.aiUs.slice(-90), "#fb923c", "µs");
+  // standings
+  const lapStr = (car) => Math.max(0, Math.min(race.finishLaps, Math.floor(car.progress + 0.0))) + "/" + race.finishLaps;
+  const pct = (car) => Math.max(0, Math.round(car.progress * 100)) + "%";
+  $("standings").innerHTML =
+    '<span class="dot" style="background:#fb923c"></span><span>MEGA pilot</span><span>' + lapStr(race.ai) + ' laps</span><span class="muted">' + pct(race.ai) + '</span>' +
+    '<span class="dot" style="background:#3fb950"></span><span>You</span><span>' + lapStr(race.player) + ' laps</span><span class="muted">' + pct(race.player) + '</span>';
+}
+
+async function raceTick() {
+  if (!race.ready || race.busy || race.state !== "racing" || activeTab !== "race") return;
+  race.busy = true;
+  try {
+    const inputs = race.ai.sensors();
+    // remember ray geometry for drawing
+    race.lastSensors = inputs;
+    race.lastRays = TRACK.ray_angles.map((deg, i) => [deg * Math.PI / 180, inputs[i] * TRACK.ray_range]);
+    const res = await fetchJSON("/api/race/step", { method: "POST", body: JSON.stringify({ inputs }) });
+    if (race.state !== "racing") { race.busy = false; return; } // reset/countdown started mid-request
+    race.calls++;
+    race.aiSteer = res.steer; race.aiThrottle = res.throttle;
+    race.aiUs.push(res.us);
+    race.aiUsSum += res.us; race.aiUsMin = Math.min(race.aiUsMin, res.us); race.aiUsMax = Math.max(race.aiUsMax, res.us);
+    race.rtt.push(res.roundtrip_ms);
+    race.rttSum += res.roundtrip_ms;
+
+    race.ai.step(res.steer, res.throttle);
+    // player car (keyboard)
+    const k = race.keys;
+    const target = (k.has("ArrowRight") || k.has("KeyD") ? 1 : 0) - (k.has("ArrowLeft") || k.has("KeyA") ? 1 : 0);
+    race.steerTarget = target;
+    race.playerSteer += (target - race.playerSteer) * 0.4;
+    const thr = (k.has("ArrowUp") || k.has("KeyW")) ? 1 : ((k.has("ArrowDown") || k.has("KeyS")) ? -0.7 : 0);
+    race.player.step(race.playerSteer, thr);
+
+    updateRaceUI();
+    drawRace();
+
+    if (race.ai.laps >= race.finishLaps || race.player.laps >= race.finishLaps) {
+      race.state = "finished";
+      const aiWon = race.ai.laps >= race.finishLaps && (race.player.laps < race.finishLaps || race.ai.progress >= race.player.progress);
+      $("overlayTitle").className = "t";
+      $("overlayTitle").innerHTML = aiWon ? '<span class="orange">MEGA WINS</span>' : '<span class="green">YOU WIN</span>';
+      $("overlaySub").textContent = "Mega pilot " + race.ai.progress.toFixed(2) + " laps · you " + race.player.progress.toFixed(2) + " laps · " +
+        race.calls + " Mega inferences, avg " + fmt(race.aiUsSum / Math.max(1, race.aiUs.length), 0) + " µs";
+      $("overlayBtn").style.display = "";
+      $("raceOverlay").classList.remove("hidden");
+    }
+  } catch (e) {
+    const sub = $("overlaySub");
+    $("overlayTitle").className = "t";
+    $("overlayTitle").innerHTML = '<span class="red">AGENT OFFLINE</span>';
+    sub.textContent = "Mega request failed: " + e.message + " — will keep retrying";
+    $("raceOverlay").classList.remove("hidden");
+    race.state = "paused";
+    setTimeout(() => {
+      if (race.state === "paused") { $("raceOverlay").classList.add("hidden"); race.state = "racing"; }
+    }, 1500);
+  }
+  race.busy = false;
+}
+
+async function loadTrack() {
+  try {
+    TRACK = await fetchJSON("/api/race/track");
+    const g = buildRaceGrid(TRACK.center, TRACK.half_width, TRACK.grid_cell, TRACK.world[0], TRACK.world[1]);
+    race.grid = g.grid; race.gx = g.gx; race.gy = g.gy; race.cell = TRACK.grid_cell; race.hw = TRACK.half_width;
+    race.ready = true;
+    initRace();
+    updateRaceUI();
+    setInterval(raceTick, 33);
+  } catch (e) {
+    $("standings").innerHTML = "<span class='red'>track load failed: " + e.message + "</span>";
+  }
+}
+loadTrack();
+clearDrawCanvas();
+drawPreview(null);
+showIdle();
+</script>
+</body>
+</html>

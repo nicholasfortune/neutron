@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+data/digits_train.csv
+data/digits_test.csv
+data/digits_test_drawn.json
+data/race_train.csv

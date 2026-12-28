@@ -265,12 +265,112 @@ namespace exporting
 		return test.passed();
 	}
 
+	inline bool export_softmax()
+	{
+		context test("export: export_softmax");
+
+		neutron::network net = small_network();
+		net.layers[1].activation = neutron::helper::activation_type::softmax;
+		const std::vector<std::vector<float>> samples = small_samples();
+		neutron::codegen::header_options options;
+		options.weight_bits = 8;
+		options.file_name = "softmax_model.h";
+		options.has_calibration = true;
+		options.temperature = 1.5f;
+		options.bias = {0.0f, -0.5f};
+		std::string text;
+		std::string error;
+		neutron::codegen::header_stats stats;
+		if (!test.expect(neutron::codegen::make_header(net, samples, samples, options, text, error, &stats), "the softmax export failed: " + error))
+		{
+			return test.passed();
+		}
+		test.expect(text.find("softmax logits") != std::string::npos, "the softmax comment is missing");
+		test.expect(text.find("Layer 1: 3 -> 2 linear (softmax logits)") != std::string::npos, "the last layer is not exported as logits");
+		test.expect(text.find("#define NEUTRON_MODEL_TEMPERATURE 1.5f") != std::string::npos, "the calibration temperature macro is missing");
+		test.expect(text.find("#define NEUTRON_MODEL_OUTPUT_BIAS_COUNT 2") != std::string::npos, "the calibration bias count macro is missing");
+		test.expect(text.find("NEUTRON_MODEL_OUTPUT_BIAS[]") != std::string::npos && text.find("0.0f, -0.5f") != std::string::npos, "the calibration bias table is missing");
+
+		neutron::int8_model model;
+		if (!test.expect(model.build(net, samples), "the softmax model did not quantise"))
+		{
+			return test.passed();
+		}
+		test.expect(model.has_softmax_output(), "the quantised model does not report its softmax output");
+		test.expect(model.layer_at(1).activation == neutron::helper::activation_type::linear, "the quantised output layer is not stored as logits");
+
+		// The desktop model returns probabilities, the exported codes are logits and the
+		// reported error is measured after softmax, in probability space
+		std::vector<int8_t> vector_outputs;
+		float expected_worst = 0.0f;
+		for (size_t s = 0; s < samples.size(); s++)
+		{
+			const std::vector<float> probabilities = model.forward_pass(samples[s]);
+			const neutron::network::output reference = net.forward_pass(samples[s]);
+			test.expect_vec_near(probabilities, reference.outputs, 0.05f, "the quantised softmax probabilities differ from the float network");
+			std::vector<int8_t> input(model.input_size());
+			std::vector<int8_t> output(model.output_size());
+			std::vector<int8_t> scratch(model.scratch_size());
+			model.quantise_input(samples[s].data(), input.data());
+			model.forward(input.data(), output.data(), scratch.data());
+			vector_outputs.insert(vector_outputs.end(), output.begin(), output.end());
+
+			std::vector<float> quantised_probabilities(model.output_size());
+			for (size_t i = 0; i < model.output_size(); i++)
+			{
+				quantised_probabilities[i] = model.dequantise_output(output[i]);
+			}
+			neutron::helper::softmax(quantised_probabilities.data(), quantised_probabilities.size(), quantised_probabilities.data());
+			for (size_t i = 0; i < quantised_probabilities.size() && i < reference.outputs.size(); i++)
+			{
+				const float difference = std::fabs(quantised_probabilities[i] - reference.outputs[i]);
+				if (difference > expected_worst)
+				{
+					expected_worst = difference;
+				}
+			}
+		}
+		same_table(test, text, "NEUTRON_MODEL_VECTOR_OUTPUTS", vector_outputs, "softmax vector outputs");
+		test.expect_near(stats.worst_output_error, expected_worst, 1e-6f, "the softmax worst error is not measured in probability space");
+		test.expect(stats.worst_output_error < 0.05f, "the softmax probability error is too large");
+
+		// The floating model follows the same logits policy
+		neutron::fp32_model float_copy;
+		if (test.expect(float_copy.build(net), "the fp32 model did not build"))
+		{
+			test.expect(float_copy.has_softmax_output(), "the fp32 model does not report its softmax output");
+			test.expect_vec_near(float_copy.forward_pass(samples[4]), net.forward_pass(samples[4]).outputs, 1e-4f, "the fp32 softmax probabilities differ from the float network");
+		}
+
+		// Invalid calibration values are refused
+		options.temperature = 0.0f;
+		error.clear();
+		test.expect(!neutron::codegen::make_header(net, samples, {}, options, text, error) && error.find("temperature") != std::string::npos, "a zero calibration temperature exported");
+		options.temperature = 1.0f;
+		options.bias = {std::numeric_limits<float>::quiet_NaN()};
+		error.clear();
+		test.expect(!neutron::codegen::make_header(net, samples, {}, options, text, error) && error.find("calibration bias") != std::string::npos, "a NaN calibration bias exported");
+
+		// A plain linear model gets none of the softmax or calibration extras
+		neutron::codegen::header_options plain_options;
+		plain_options.weight_bits = 8;
+		plain_options.file_name = "plain_model.h";
+		error.clear();
+		if (test.expect(neutron::codegen::make_header(small_network(), samples, samples, plain_options, text, error), "the plain export failed: " + error))
+		{
+			test.expect(text.find("softmax") == std::string::npos && text.find("NEUTRON_MODEL_TEMPERATURE") == std::string::npos, "a plain model got softmax or calibration extras");
+		}
+
+		return test.passed();
+	}
+
 	inline bool exporting()
 	{
 		return testman::run_suite("export", {
 			{"export_widths", export_widths},
 			{"export_golden_vectors", export_golden_vectors},
 			{"export_errors", export_errors},
+			{"export_softmax", export_softmax},
 		});
 	}
 }

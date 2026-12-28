@@ -10,6 +10,7 @@
 #include "cli.hpp"
 #include "export.hpp"
 #include "mcu.hpp"
+#include "report.hpp"
 
 namespace testman
 {
@@ -30,6 +31,7 @@ namespace testman
 			{"cli", cli::cli},
 			{"export", exporting::exporting},
 			{"mcu", mcu::mcu},
+			{"report", reporting_tests::reporting},
 		};
 
 		uint32_t suites_passed = 0;

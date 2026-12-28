@@ -165,26 +165,38 @@ namespace neutron
 		{
 			return 1.0f;
 		}
-		// Stored in .neu files as these codes, so they must never be renumbered
+		// Stored in .neu files as these codes, so they must never be renumbered.
+		// softmax is only valid on the output layer and is always paired with cross-entropy.
 		enum class activation_type : uint32_t
 		{
 			relu = 0,
-			linear = 1
+			linear = 1,
+			softmax = 2
 		};
 		using activation_fn = float (*)(float);
-		// Picks the activation functions for a stored activation code
+		// Picks the activation functions for a stored activation code. softmax has no per-neuron
+		// function (it reads the whole layer at once), so the forward and backward passes handle it
+		// explicitly; these fall back to linear so a stray call cannot apply relu by accident.
 		activation_fn activation_for(activation_type type)
 		{
-			return (type == activation_type::linear) ? linear_activation : activation_function;
+			return (type == activation_type::linear || type == activation_type::softmax) ? linear_activation : activation_function;
 		}
 		activation_fn activation_derivative_for(activation_type type)
 		{
-			return (type == activation_type::linear) ? linear_activation_derivative : activation_function_derivative;
+			return (type == activation_type::linear || type == activation_type::softmax) ? linear_activation_derivative : activation_function_derivative;
 		}
 		// The canonical name of an activation, for messages and command line output
 		const char *activation_name(activation_type type)
 		{
-			return (type == activation_type::linear) ? "linear" : "relu";
+			switch (type)
+			{
+			case activation_type::linear:
+				return "linear";
+			case activation_type::softmax:
+				return "softmax";
+			default:
+				return "relu";
+			}
 		}
 		// Picks an activation from its name, ignoring case. Text belongs at the edges (flags, messages),
 		// never in the forward or backward pass, where the code is carried as an integer and resolved once.
@@ -206,6 +218,11 @@ namespace neutron
 				out = activation_type::linear;
 				return true;
 			}
+			if (lowered == "softmax")
+			{
+				out = activation_type::softmax;
+				return true;
+			}
 			return false;
 		}
 		float loss_function(float y_hat, float y)
@@ -215,6 +232,92 @@ namespace neutron
 		float loss_function_gradient(float y_hat, float y, float activation_derivative_of_z)
 		{
 			return (y_hat - y) * activation_derivative_of_z;
+		}
+		// Numerically stable softmax: `out` gets `count` probabilities summing to one. `out` may be
+		// the same buffer as `logits`. Non-finite logits fall back to a uniform distribution rather
+		// than putting NaNs into the network.
+		inline void softmax(const float *logits, size_t count, float *out)
+		{
+			if (count == 0 || logits == nullptr || out == nullptr)
+			{
+				return;
+			}
+			float maximum = logits[0];
+			for (size_t i = 1; i < count; i++)
+			{
+				if (logits[i] > maximum)
+				{
+					maximum = logits[i];
+				}
+			}
+			if (!std::isfinite(maximum))
+			{
+				const float uniform = 1.0f / static_cast<float>(count);
+				for (size_t i = 0; i < count; i++)
+				{
+					out[i] = uniform;
+				}
+				return;
+			}
+			double sum = 0.0;
+			for (size_t i = 0; i < count; i++)
+			{
+				const double value = std::exp(static_cast<double>(logits[i]) - static_cast<double>(maximum));
+				out[i] = static_cast<float>(value);
+				sum += value;
+			}
+			if (!(sum > 0.0) || !std::isfinite(sum))
+			{
+				const float uniform = 1.0f / static_cast<float>(count);
+				for (size_t i = 0; i < count; i++)
+				{
+					out[i] = uniform;
+				}
+				return;
+			}
+			for (size_t i = 0; i < count; i++)
+			{
+				out[i] = static_cast<float>(static_cast<double>(out[i]) / sum);
+			}
+		}
+		// Mean cross-entropy over `count` outputs, straight from logits and target probabilities:
+		// (1 / count) * -sum_j target[j] * (logit[j] - logsumexp(logits)). This is the loss the
+		// softmax output layer trains on; the reported value is the full cross-entropy divided by
+		// the output count, matching how the MSE loss is reported.
+		inline float cross_entropy(const float *logits, const float *targets, size_t count)
+		{
+			if (count == 0 || logits == nullptr || targets == nullptr)
+			{
+				return -1.0f;
+			}
+			float maximum = logits[0];
+			for (size_t i = 1; i < count; i++)
+			{
+				if (logits[i] > maximum)
+				{
+					maximum = logits[i];
+				}
+			}
+			if (!std::isfinite(maximum))
+			{
+				return -1.0f;
+			}
+			double sum = 0.0;
+			for (size_t i = 0; i < count; i++)
+			{
+				sum += std::exp(static_cast<double>(logits[i]) - static_cast<double>(maximum));
+			}
+			const double log_sum = static_cast<double>(maximum) + std::log(sum);
+			double loss = 0.0;
+			for (size_t i = 0; i < count; i++)
+			{
+				loss -= static_cast<double>(targets[i]) * (static_cast<double>(logits[i]) - log_sum);
+			}
+			if (loss < 0.0)
+			{
+				loss = 0.0; // rounding can leave a perfect prediction a hair below zero
+			}
+			return static_cast<float>(loss / static_cast<double>(count));
 		}
 		// Returns `count` values starting at `start`, or an empty array when the range runs past the end
 		std::vector<float> slice(const std::vector<float> &values, size_t start, size_t count)
@@ -387,6 +490,36 @@ namespace neutron
 			weights = 0,
 			biases = 1
 		};
+
+		// Canonical names for tensor map entries, for messages and JSON output
+		inline const char *dtype_name(uint8_t code)
+		{
+			switch (static_cast<dtype>(code))
+			{
+			case dtype::fp32:
+				return "fp32";
+			case dtype::fp16:
+				return "fp16";
+			case dtype::bf16:
+				return "bf16";
+			case dtype::int8:
+				return "int8";
+			case dtype::uint8:
+				return "uint8";
+			case dtype::int4:
+				return "int4";
+			case dtype::uint4:
+				return "uint4";
+			case dtype::int16:
+				return "int16";
+			default:
+				return "unknown";
+			}
+		}
+		inline const char *role_name(uint8_t code)
+		{
+			return (code == static_cast<uint8_t>(role::weights)) ? "weights" : (code == static_cast<uint8_t>(role::biases)) ? "biases" : "unknown";
+		}
 
 		// ---------- little-endian field helpers ----------
 
@@ -1155,6 +1288,10 @@ namespace neutron
 		constexpr uint16_t tag_producer = 6;    // utf-8 text
 		constexpr uint16_t tag_created = 7;     // u64 unix seconds
 		constexpr uint16_t tag_training = 8;    // u32 seed, u32 epochs, f32 learning rate, f32 final loss, u32 samples
+		constexpr uint16_t tag_labels = 9;      // u32 count, then per label: u32 length, utf-8 bytes
+		constexpr uint16_t tag_calibration = 10; // f32 temperature, u32 count, f32 bias[count]
+		constexpr uint16_t tag_preprocessing = 11; // utf-8 text
+		constexpr uint16_t tag_dataset = 12;    // u32 crc32 of the training csv, u64 bytes
 
 		struct metadata_record
 		{
@@ -1767,6 +1904,14 @@ namespace neutron
 			uint64_t created = 0; // unix seconds, 0 = not written
 			bool has_training = false;
 			training_info training;
+			std::vector<std::string> labels; // one class label per output, optional
+			bool has_calibration = false;
+			float temperature = 1.0f; // p = softmax(logits / temperature + bias)
+			std::vector<float> bias;  // one per output, optional; bias[0] is the softmax gauge zero
+			std::string preprocessing; // free text describing how inputs are fed to the model
+			bool has_dataset = false;
+			uint32_t dataset_crc32 = 0; // crc-32 of the training csv file's bytes
+			uint64_t dataset_bytes = 0;
 		};
 
 		// One layer as stored in the metadata's layer table
@@ -2027,6 +2172,52 @@ namespace neutron
 				put_u32(training + 16, info.training.samples);
 				metadata_add(meta, tag_training, training, 20);
 			}
+			if (!info.labels.empty())
+			{
+				std::vector<uint8_t> labels(4, 0);
+				put_u32(labels.data(), static_cast<uint32_t>(info.labels.size()));
+				for (const std::string &label : info.labels)
+				{
+					const size_t start = labels.size();
+					labels.resize(start + 4, 0);
+					put_u32(labels.data() + start, static_cast<uint32_t>(label.size()));
+					labels.insert(labels.end(), label.begin(), label.end());
+				}
+				metadata_add(meta, tag_labels, labels.data(), static_cast<uint32_t>(labels.size()));
+			}
+			if (info.has_calibration && std::isfinite(info.temperature) && info.temperature > 0.0f)
+			{
+				bool finite = true;
+				for (const float value : info.bias)
+				{
+					if (!std::isfinite(value))
+					{
+						finite = false;
+					}
+				}
+				if (finite)
+				{
+					std::vector<uint8_t> calibration(8 + info.bias.size() * 4, 0);
+					put_f32(calibration.data(), info.temperature);
+					put_u32(calibration.data() + 4, static_cast<uint32_t>(info.bias.size()));
+					for (size_t i = 0; i < info.bias.size(); i++)
+					{
+						put_f32(calibration.data() + 8 + i * 4, info.bias[i]);
+					}
+					metadata_add(meta, tag_calibration, calibration.data(), static_cast<uint32_t>(calibration.size()));
+				}
+			}
+			if (!info.preprocessing.empty())
+			{
+				metadata_add_string(meta, tag_preprocessing, info.preprocessing);
+			}
+			if (info.has_dataset)
+			{
+				uint8_t dataset[12] = {0};
+				put_u32(dataset + 0, info.dataset_crc32);
+				put_u64(dataset + 4, info.dataset_bytes);
+				metadata_add(meta, tag_dataset, dataset, 12);
+			}
 
 			return meta;
 		}
@@ -2270,6 +2461,7 @@ namespace neutron
 		// Reads the tier one metadata of a v3 file. Returns false when the file is not a readable v3 image.
 		inline bool read_model_info(const char *location, model_info &out)
 		{
+			out = model_info{};
 			image view;
 			if (!view.load(location))
 			{
@@ -2310,6 +2502,71 @@ namespace neutron
 				out.training.learning_rate = get_f32(record.payload + 8);
 				out.training.final_loss = get_f32(record.payload + 12);
 				out.training.samples = get_u32(record.payload + 16);
+			}
+			if (metadata_find(records, tag_labels, record) && record.length >= 4)
+			{
+				const uint32_t count = get_u32(record.payload);
+				size_t offset = 4;
+				std::vector<std::string> labels;
+				bool good = true;
+				for (uint32_t i = 0; i < count; i++)
+				{
+					if (record.length - offset < 4)
+					{
+						good = false;
+						break;
+					}
+					const uint32_t length = get_u32(record.payload + offset);
+					offset += 4;
+					if (length > record.length - offset)
+					{
+						good = false;
+						break;
+					}
+					labels.push_back(std::string(reinterpret_cast<const char *>(record.payload + offset), length));
+					offset += length;
+				}
+				if (good && offset == record.length)
+				{
+					out.labels = labels;
+				}
+			}
+			if (metadata_find(records, tag_calibration, record) && record.length >= 8 && (record.length - 8) % 4 == 0)
+			{
+				const float temperature = get_f32(record.payload);
+				const uint32_t count = get_u32(record.payload + 4);
+				const bool shape_ok = count == (record.length - 8) / 4;
+				const bool finite = std::isfinite(temperature) && temperature > 0.0f;
+				std::vector<float> bias;
+				bool bias_finite = true;
+				if (shape_ok)
+				{
+					bias.resize(count);
+					for (uint32_t i = 0; i < count; i++)
+					{
+						bias[i] = get_f32(record.payload + 8 + i * 4);
+						if (!std::isfinite(bias[i]))
+						{
+							bias_finite = false;
+						}
+					}
+				}
+				if (shape_ok && finite && bias_finite)
+				{
+					out.has_calibration = true;
+					out.temperature = temperature;
+					out.bias = bias;
+				}
+			}
+			if (metadata_find(records, tag_preprocessing, record))
+			{
+				out.preprocessing.assign(reinterpret_cast<const char *>(record.payload), record.length);
+			}
+			if (metadata_find(records, tag_dataset, record) && record.length == 12)
+			{
+				out.has_dataset = true;
+				out.dataset_crc32 = get_u32(record.payload + 0);
+				out.dataset_bytes = get_u64(record.payload + 4);
 			}
 
 			return true;
@@ -2482,6 +2739,31 @@ namespace neutron
 			{
 				return forward_pass_into(inputs, result);
 			}
+			// Mean loss of a forward pass against a target, using the loss that matches the output
+			// layer: mean cross-entropy for a softmax output, mean squared error otherwise. Returns
+			// -1.0f when the output or target does not fit the network.
+			float sample_loss(const output &result, const std::vector<float> &target) const
+			{
+				if (layers.empty() || target.size() != layers.back().output_size || result.outputs.size() != target.size())
+				{
+					return -1.0f;
+				}
+				if (layers.back().activation == helper::activation_type::softmax)
+				{
+					if (result.pre_activations.size() < target.size())
+					{
+						return -1.0f;
+					}
+					// Cross-entropy comes straight from the logits, the last layer's pre-activations
+					return helper::cross_entropy(result.pre_activations.data() + result.pre_activations.size() - target.size(), target.data(), target.size());
+				}
+				float loss = 0.0f;
+				for (size_t i = 0; i < target.size(); i++)
+				{
+					loss += helper::loss_function(result.outputs[i], target[i]);
+				}
+				return loss / static_cast<float>(target.size());
+			}
 			// Compares forward pass output to the target output and calculates how to nudge the neural network closer to the correct output.
 			backprop_gradients backpropagation(const neutron::network::output &output, const std::vector<float> &target_output)
 			{
@@ -2555,13 +2837,12 @@ namespace neutron
 					return -1.0f;
 				}
 
-				float loss = 0.0f;
-				const std::vector<float> &outputs = workspace.forward.outputs;
-				for (size_t i = 0; i < target.size(); i++)
+				const float loss = sample_loss(workspace.forward, target);
+				if (loss < 0.0f)
 				{
-					loss += helper::loss_function(outputs[i], target[i]);
+					NEUTRON_CERR << "train_step: the loss could not be computed\n";
+					return -1.0f;
 				}
-				loss /= static_cast<float>(target.size());
 
 				apply_gradients(workspace.gradients, learning_rate);
 				return loss;
@@ -2590,14 +2871,7 @@ namespace neutron
 					return -1.0f;
 				}
 
-				float loss = 0.0f;
-				const std::vector<float> &outputs = workspace.forward.outputs;
-				for (size_t i = 0; i < target.size(); i++)
-				{
-					loss += helper::loss_function(outputs[i], target[i]);
-				}
-				loss /= static_cast<float>(target.size());
-				return loss;
+				return sample_loss(workspace.forward, target);
 			}
 
 			// Prints out the contents of a neural network. Does nothing under NEUTRON_NO_IO.
@@ -2717,10 +2991,15 @@ namespace neutron
 					network::layer &layer = new_network.layers[i];
 					layer.input_size = description[i].input_size;
 					layer.output_size = description[i].output_size;
-					if (description[i].activation > static_cast<uint32_t>(helper::activation_type::linear))
+					if (description[i].activation > static_cast<uint32_t>(helper::activation_type::softmax))
 					{
 						NEUTRON_CERR << "read_network: layer " << i << " has an unknown activation code " << description[i].activation << ", using relu\n";
 						layer.activation = helper::activation_type::relu;
+					}
+					else if (description[i].activation == static_cast<uint32_t>(helper::activation_type::softmax) && i + 1 != description.size())
+					{
+						NEUTRON_CERR << "read_network: layer " << i << " uses softmax, only the output layer may\n";
+						return neutron::network{};
 					}
 					else
 					{
@@ -2761,6 +3040,14 @@ namespace neutron
 				{
 					NEUTRON_CERR << "forward_pass: inputs do not match that of the provided neural network\n";
 					return false;
+				}
+				for (size_t i = 0; i + 1 < layers.size(); i++)
+				{
+					if (layers[i].activation == helper::activation_type::softmax)
+					{
+						NEUTRON_CERR << "forward_pass: layer " << i << " uses softmax, only the output layer may\n";
+						return false;
+					}
 				}
 
 				result.inputs = inputs;
@@ -2806,6 +3093,9 @@ namespace neutron
 						break;
 					case helper::activation_type::linear:
 						break; // the sums are already the activations
+					case helper::activation_type::softmax:
+						helper::softmax(activations, current.output_size, activations);
+						break;
 					default:
 					{
 						const helper::activation_fn activate = helper::activation_for(current.activation);
@@ -2880,6 +3170,11 @@ namespace neutron
 						NEUTRON_CERR << "backpropagation: layer " << i << "'s input size does not match the previous layer\n";
 						return false;
 					}
+					if (layers[i].activation == helper::activation_type::softmax && i + 1 != layers.size())
+					{
+						NEUTRON_CERR << "backpropagation: layer " << i << " uses softmax, only the output layer may\n";
+						return false;
+					}
 					neurons += layers[i].output_size;
 				}
 				if (output.activations.size() != neurons)
@@ -2926,6 +3221,13 @@ namespace neutron
 						}
 						break;
 					case helper::activation_type::linear:
+						for (size_t j = 0; j < layers[last].output_size; j++)
+						{
+							delta[j] = output.outputs[j] - target_output[j];
+						}
+						break;
+					case helper::activation_type::softmax:
+						// Combined softmax and cross-entropy: the error is the probability minus the target
 						for (size_t j = 0; j < layers[last].output_size; j++)
 						{
 							delta[j] = output.outputs[j] - target_output[j];
@@ -3099,11 +3401,21 @@ namespace neutron
 				layers.clear();
 				widest = 0;
 				first_scale = 0.0f;
+				softmax_output = false;
 				if (net.layers.empty())
 				{
 					NEUTRON_CERR << "quantised_model: the network has no layers\n";
 					return false;
 				}
+				for (size_t i = 0; i + 1 < net.layers.size(); i++)
+				{
+					if (net.layers[i].activation == helper::activation_type::softmax)
+					{
+						NEUTRON_CERR << "quantised_model: only the output layer may use softmax\n";
+						return false;
+					}
+				}
+				softmax_output = net.layers.back().activation == helper::activation_type::softmax;
 				if (samples.empty())
 				{
 					NEUTRON_CERR << "quantised_model: needs at least one sample to calibrate the scales\n";
@@ -3161,9 +3473,12 @@ namespace neutron
 					size_t offset = 0;
 					for (size_t i = 0; i < net.layers.size(); i++)
 					{
+						// A softmax output is quantised as raw logits, so measure the pre-activations
+						const bool logits = softmax_output && i + 1 == net.layers.size();
+						const std::vector<float> &values = logits ? result.pre_activations : result.activations;
 						for (size_t j = 0; j < net.layers[i].output_size; j++)
 						{
-							float value = result.activations[offset + j];
+							float value = values[offset + j];
 							if (value < 0.0f)
 							{
 								value = -value;
@@ -3188,7 +3503,8 @@ namespace neutron
 					layer &target = layers[i];
 					target.input_size = source.input_size;
 					target.output_size = source.output_size;
-					target.activation = source.activation;
+					// A softmax output layer is quantised as raw logits; forward_pass applies softmax
+					target.activation = (softmax_output && i + 1 == net.layers.size()) ? helper::activation_type::linear : source.activation;
 					target.input_scale = i == 0 ? first_scale : layers[i - 1].output_scale;
 
 					float output_peak = 0.0f;
@@ -3298,6 +3614,9 @@ namespace neutron
 			// Float size of one input step and of one output step
 			float input_scale() const { return first_scale; }
 			float output_scale() const { return layers.empty() ? 0.0f : layers.back().output_scale; }
+			// True when the source network had a softmax output layer. forward() returns logit codes
+			// in that case and forward_pass() applies the softmax in float.
+			bool has_softmax_output() const { return softmax_output; }
 
 			// Quantises a float input (input_size values) with the input scale
 			void quantise_input(const float *input, code_type *out) const
@@ -3423,6 +3742,10 @@ namespace neutron
 				{
 					outputs[i] = static_cast<float>(codes[i]) * step;
 				}
+				if (softmax_output)
+				{
+					helper::softmax(outputs.data(), outputs.size(), outputs.data());
+				}
 				return outputs;
 			}
 
@@ -3533,6 +3856,7 @@ namespace neutron
 			std::vector<layer> layers;
 			float first_scale = 0.0f;
 			size_t widest = 0;
+			bool softmax_output = false;
 	};
 
 	// Integer inference at 4, 8 or 16 bits per weight
@@ -3596,16 +3920,23 @@ namespace neutron
 			{
 				layers.clear();
 				widest = 0;
+				softmax_output = false;
 				if (net.layers.empty())
 				{
 					NEUTRON_CERR << "float_model: the network has no layers\n";
 					return false;
 				}
-				for (const neutron::network::layer &current : net.layers)
+				for (size_t i = 0; i < net.layers.size(); i++)
 				{
+					const neutron::network::layer &current = net.layers[i];
 					if (current.weights.size() != static_cast<size_t>(current.input_size) * current.output_size || current.biases.size() != current.output_size)
 					{
 						NEUTRON_CERR << "float_model: a layer's weights or biases do not match its dimensions\n";
+						return false;
+					}
+					if (current.activation == helper::activation_type::softmax && i + 1 != net.layers.size())
+					{
+						NEUTRON_CERR << "float_model: only the output layer may use softmax\n";
 						return false;
 					}
 					if (current.output_size > widest)
@@ -3613,6 +3944,7 @@ namespace neutron
 						widest = current.output_size;
 					}
 				}
+				softmax_output = net.layers.back().activation == helper::activation_type::softmax;
 
 				layers.resize(net.layers.size());
 				for (size_t i = 0; i < net.layers.size(); i++)
@@ -3621,7 +3953,8 @@ namespace neutron
 					layer &target = layers[i];
 					target.input_size = source.input_size;
 					target.output_size = source.output_size;
-					target.activation = source.activation;
+					// A softmax output layer is stored as raw logits; forward_pass applies softmax
+					target.activation = (softmax_output && i + 1 == net.layers.size()) ? helper::activation_type::linear : source.activation;
 					target.weights.resize(source.weights.size());
 					for (size_t k = 0; k < source.weights.size(); k++)
 					{
@@ -3641,6 +3974,9 @@ namespace neutron
 			size_t layer_count() const { return layers.size(); }
 			// How many scalars one forward() call needs for `scratch`
 			size_t scratch_size() const { return 2 * widest; }
+			// True when the source network had a softmax output layer. forward() returns logits in
+			// that case and forward_pass() applies the softmax in float.
+			bool has_softmax_output() const { return softmax_output; }
 			// RAM the stored weights and biases take
 			size_t weight_bytes() const
 			{
@@ -3821,12 +4157,17 @@ namespace neutron
 				forward(encoded.data(), results.data(), scratch.data());
 				outputs.resize(output_size());
 				decode_output(results.data(), outputs.data());
+				if (softmax_output)
+				{
+					helper::softmax(outputs.data(), outputs.size(), outputs.data());
+				}
 				return outputs;
 			}
 
 		private:
 			std::vector<layer> layers;
 			size_t widest = 0;
+			bool softmax_output = false;
 	};
 
 	// Inference in a chosen floating format
