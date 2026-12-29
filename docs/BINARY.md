@@ -102,10 +102,13 @@ are skipped, duplicate tags and truncated records are invalid.
 | 10 | `float temperature, uint32 count, float bias[count]` | calibration: `p = softmax(logits / temperature + bias)`; `bias` may be empty (temperature only) and `bias[0]` is the softmax gauge zero |
 | 11 | UTF-8 | preprocessing notes, how inputs are prepared for the model |
 | 12 | `uint32 crc32, uint64 bytes` | fingerprint of the training CSV file's bytes |
+| 13 | execution plan, see below | optional fixed-point runtime metadata for stored integer weights |
 
 Tags 1 and 2 are required for a network file; 3 to 12 are optional descriptive metadata (tier one)
-and never change how the weights are interpreted. Unknown tags are skipped, so readers written
-before tags 9 to 12 existed still read files that carry them. Labels use explicit lengths rather
+and never change how the weights are interpreted. Tag 13 is an optional execution plan: it does
+not change how weights are stored or decoded by float readers, but it lets `native_model` run the
+stored integer tensor bytes directly at fixed point. Unknown tags are skipped, so readers written
+before tags 9 to 13 existed still read files that carry them. Labels use explicit lengths rather
 than newline separators so any UTF-8 text round-trips. The calibration payload is accepted when
 the temperature is finite and positive, the bias count matches the payload length, and every bias
 is finite; invalid records are ignored on read and never written.
@@ -117,6 +120,56 @@ activation and falls back to ReLU; the output layer's pre-activations remain ava
 in the tensor map, which is how integer exports of softmax models work. The file version stays
 `300`: the records are optional extensions of v3, not a new layout.
 
+## Execution plan (tag 13, optional)
+
+Tag 13 describes how to run the stored integer weight tensors directly, without decoding them to
+float and re-quantising. It is written for `int4`, `uint4`, `int8`, `uint8` or `int16` weights; a
+file without it remains valid and readers fall back to the float path. The tensor bytes and their
+scales/zero points are not changed when a plan is added.
+
+All fields are little-endian:
+
+| Offset | Size | Field | Type | Notes |
+|---|---|---|---|---|
+| 0 | 4 | `version` | `uint32_t` | 1 |
+| 4 | 4 | `input_size` | `uint32_t` | matches tag 1 |
+| 8 | 4 | `input_scale` | `float` | finite, positive; one input code step |
+| 12 | 4 | `layer_count` | `uint32_t` | matches tag 2 |
+| 16 | 4 | `reserved` | `uint32_t` | must be 0 |
+
+Each layer follows, in order, with a 36 byte fixed part and then its per-neuron arrays:
+
+| Offset | Size | Field | Type | Notes |
+|---|---|---|---|---|
+| 0 | 4 | `input_size` | `uint32_t` | must chain from the previous layer |
+| 4 | 4 | `output_size` | `uint32_t` | |
+| 8 | 1 | `weight_dtype` | `uint8_t` | dtype code of the weight tensor (int4/uint4/int8/uint8/int16) |
+| 9 | 1 | `activation` | `uint8_t` | activation code from tag 2 (softmax is exported as linear logits at runtime) |
+| 10 | 2 | `reserved` | `uint8_t[2]` | must be 0 |
+| 12 | 4 | `input_scale` | `float` | finite, positive |
+| 16 | 4 | `output_scale` | `float` | finite, positive |
+| 20 | 4 | `weight_scale` | `float` | must equal the weight tensor entry's `scale` |
+| 24 | 4 | `weight_zero_point` | `int32_t` | must equal the weight tensor entry's `zero_point` |
+| 28 | 4 | `weight_crc32` | `uint32_t` | CRC-32 of the packed weight bytes (without alignment padding) |
+| 32 | 4 | `bias_crc32` | `uint32_t` | CRC-32 of the packed bias bytes (without alignment padding) |
+
+The layer's arrays are stored back to back, one value per output neuron:
+
+* `biases`: `int32_t` for 4/8 bit weights, `int64_t` for 16 bit weights, in accumulator units
+  (`bias / (weight_scale * input_scale)`).
+* `multipliers`: `uint16_t` for 4/8 bit weights, `int64_t` for 16 bit weights.
+* `pre_shifts`: `uint8_t`, 0..30 for 4/8 bit, 0..60 for 16 bit.
+* `post_shifts`: `uint8_t`, same bounds.
+
+The integer forward pass uses the stored affine weight values
+`weight_scale * (code - weight_zero_point)` with symmetric activation codes (`-127..127` for 4/8
+bit weights, `-32767..32767` for 16 bit weights), adds the integer bias, and requantises as
+`((accumulator >> pre_shift) * multiplier) >> post_shift` with rounding shifts. Because the plan
+carries a CRC for both tensors on every layer, `native_model` refuses a plan that does not match
+the stored bytes; `neutroncli quantise` and integer training write or replace the tag without
+changing those bytes. Like the other metadata, tag 13 is covered by `map_crc32` (and by ECC when
+enabled).
+
 ## Checksums
 
 CRC-32 (ISO-HDLC, the zlib/xz polynomial), computed over:
@@ -127,8 +180,9 @@ CRC-32 (ISO-HDLC, the zlib/xz polynomial), computed over:
 | `map_crc32` | the tensor map **plus** the metadata blob, from `map_offset` to `meta_offset + meta_size` |
 | `data_crc32` | the tensor block, `size` bytes including alignment padding |
 
-Together these cover every byte except the optional parity section. When `checksum_algo = 0` all
-three fields are zero and no checking is done; the structure is still validated.
+Together these cover every byte except the optional parity section; `verify` checks that section's
+ECC syndromes separately. When `checksum_algo = 0` all three fields are zero and no checking is
+done; the structure is still validated.
 
 ## Error correction (optional)
 
@@ -144,7 +198,9 @@ once, which is what makes page failures in flash survivable.
 * Parity is stored at `ecc_offset` as `C * P` bytes: codeword `c`'s parity is at
 `ecc_offset + c * P`, in the order the encoder produces it.
 * Decoding is bounded distance: more than `P / 2` errors in one codeword may be miscorrected into
-a different valid codeword. Always check the CRCs after a repair.
+a different valid codeword. Always check the CRCs after a repair. `repair` writes corrected data
+and parity bytes back; `verify` checks every codeword's syndromes, so parity-only corruption is
+reported even though the CRCs do not cover the parity section.
 
 The parity section is the tail of the file, so a reader that does not implement ECC can simply stop
 at `ecc_offset` (or `file_size` when `ecc_scheme = 0`) and ignore it.
@@ -155,7 +211,7 @@ at `ecc_offset` (or `file_size` when `ecc_scheme = 0`) and ignore it.
 |---|---|
 | v1 | no magic, `uint32` block sizes, config = input size |
 | v2 | config gained one activation code per layer |
-| v3 | this document: magic, header checksum, typed tensor map, 64-bit offsets, metadata records, optional Reed-Solomon; v3.00 metadata later extended with tags 9-12 (labels, calibration, preprocessing, dataset) and activation code 2 (softmax output) without changing the version |
+| v3 | this document: magic, header checksum, typed tensor map, 64-bit offsets, metadata records, optional Reed-Solomon; v3.00 metadata later extended with tags 9-13 (labels, calibration, preprocessing, dataset, execution plan) and activation code 2 (softmax output) without changing the version |
 
 v3 is the only version Neutron reads or writes. Files without the `NEU3` magic are not neutron
 files and are rejected.

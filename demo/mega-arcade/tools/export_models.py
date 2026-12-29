@@ -5,7 +5,8 @@ Reads models/digits_i8.neu and models/race_i8.neu (int8 weights from neutroncli)
 computes per-layer activation scales from calibration data, simulates the exact
 integer kernel path in Python to validate accuracy, and writes:
 
-  arduino/mega_arcade/models_generated.h   (PROGMEM int8 weights, fp32 biases, scales)
+  arduino/mega_arcade/models_generated.h   (PROGMEM offset-binary int8 weights,
+                                            fixed-point hidden requant, fp32 last layer)
   models/model_stats.json                  (architecture + calibration + accuracy stats)
 """
 import json
@@ -104,61 +105,116 @@ def q_input(x):
     return out
 
 
+def choose_requant(ratio, bound):
+    """Pick fixed-point hidden requantisation parameters (32-bit accumulator).
+
+    Matches neutron::quantised_model's 32-bit search: the accumulator is shifted
+    right by pre, multiplied by a 16-bit multiplier, then shifted right by post.
+    """
+    pre = 0
+    post = 0
+    while bound / (2.0 ** pre) > 32000.0 and pre < 30:
+        pre += 1
+    scaled = ratio * (2.0 ** pre)
+    while scaled > 60000.0 and pre < 30:
+        pre += 1
+        scaled *= 0.5
+    while scaled < 16384.0 and post < 30:
+        post += 1
+        scaled *= 2.0
+    mult = int(scaled + 0.5)
+    mult = max(1, min(65535, mult))
+    return pre, post, mult
+
+
 def build_params(layers, out_scales):
-    """Offset-binary unsigned kernel parameters.
+    """Offset-binary weights plus fixed-point hidden requantisation parameters.
 
     Activations and weights are stored biased by +128 (uint8, 0..255) so the AVR
     compiles the MAC to a single unsigned MUL instead of a signed-multiply library
-    call. With u = x + 128 and v = q + 128:
-      sum(x*q) - zp*sum(x) = sum(u*v) - (128+zp)*sum(u) - 128*(sum_row(q) + zp*n)
-    The constant term is folded into a per-neuron bias, so the kernel only needs:
-      z = b_adj[j] + c1 * acc_u  -  c2 * sum(u)
-    where c1 = Sx*Sw/Sy and c2 = Sx*Sw*(128+zp)/Sy (Sy = 1 for the linear last layer).
+    call. With u = x + 128, v = q + 128 and offset = 128 + zp:
+      sum(x*q) - zp*sum(x) = sum(u*v) - offset*sum(u) - 128*(sum_row(q) - zp*n)
+
+    Hidden layers fold the row term into an integer adjusted bias and requantise
+    in fixed point:
+      t = sum(u*v) - offset*sum(u)
+      z = requantise(t + b_acc[j], pre, mult, post)
+    Last layer stays float for the existing protocol outputs:
+      out[j] = b_float[j] + c1 * t
     """
     params = []
     in_scale = INPUT_SCALE
     last = len(layers) - 1
     for i, L in enumerate(layers):
         n_in, n_out, codes, zp, sw, b = L["in"], L["out"], L["codes"], L["zp"], L["scale"], L["bias"]
+        if n_in > 255:
+            raise ValueError("layer input too wide for the 8-bit dot-product loop")
         sy = out_scales[i] if i != last else 1.0
         c1 = in_scale * sw / sy
-        c2 = in_scale * sw * (128 + zp) / sy
-        cons = 128.0 * in_scale * sw
-        b_adj = []
-        for j in range(n_out):
-            row = j * n_in
-            qsum = sum(codes[row:row + n_in])
-            b_adj.append((b[j] - cons * (qsum - zp * n_in)) / sy)
-        params.append({"w": [c + 128 for c in codes], "b": b_adj, "c1": c1, "c2": c2,
-                       "in": n_in, "out": n_out})
+        offset = 128 + zp
+        if offset < -2147483648 or offset > 2147483647:
+            raise ValueError("offset-binary zero point does not fit int32")
+        P = {"w": [c + 128 for c in codes], "in": n_in, "out": n_out, "offset": int(offset)}
+        if i == last:
+            # Last layer keeps float output for the serial/UI contract (2 or 10 neurons).
+            b_float = []
+            for j in range(n_out):
+                row = j * n_in
+                qsum = sum(codes[row:row + n_in])
+                b_float.append(b[j] - 128.0 * in_scale * sw * (qsum - zp * n_in))
+            P["c1"] = in_scale * sw
+            P["b_float"] = b_float
+        else:
+            b_int = []
+            for j in range(n_out):
+                row = j * n_in
+                qsum = sum(codes[row:row + n_in])
+                val = b[j] / (in_scale * sw) - 128.0 * (qsum - zp * n_in)
+                b_int.append(int(val + (0.5 if val >= 0 else -0.5)))
+            bound = n_in * 255 * 255 + abs(offset) * 255 * n_in + max(abs(v) for v in b_int)
+            if bound >= 2 ** 31:
+                raise ValueError("hidden accumulator bound %d does not fit int32" % bound)
+            pre, post, mult = choose_requant(c1, bound)
+            P.update({"b_int": b_int, "pre": pre, "post": post, "mult": mult, "bound": bound})
+        params.append(P)
         if i != last:
             in_scale = out_scales[i]
     return params
 
 
+def requantise(value, pre, mult, post):
+    """Exact integer model of avrnn::requantise (arithmetic right shifts)."""
+    if pre > 0:
+        value = (value + (1 << (pre - 1))) >> pre
+    value *= mult
+    if post > 0:
+        value = (value + (1 << (post - 1))) >> post
+    return value
+
+
 def fwd_int8(params, xq):
-    """Model of the AVR kernel: uint8 offset-binary activations/weights, uint32 MAC."""
+    """Model of the AVR kernel: offset-binary uint8 MAC + fixed-point hidden requant."""
     cur = [x + 128 for x in xq]  # biased activations, 0..255
     last = len(params) - 1
     for i, P in enumerate(params):
-        w, b, c1, c2, n_in, n_out = P["w"], P["b"], P["c1"], P["c2"], P["in"], P["out"]
+        w, n_in, n_out = P["w"], P["in"], P["out"]
         usum = sum(cur)
-        base = c2 * float(usum)
         ys = []
         for j in range(n_out):
             acc = 0
             row = j * n_in
             for k in range(n_in):
                 acc += cur[k] * w[row + k]
-            z = b[j] + c1 * float(acc) - base
+            t = acc - P["offset"] * usum
             if i == last:
-                ys.append(z)
+                ys.append(P["b_float"][j] + P["c1"] * float(t))
             else:
-                if z < 0.0:
-                    z = 0.0
-                if z > 127.0:
-                    z = 127.0
-                ys.append(int(z + 0.5) + 128)
+                z = requantise(t + P["b_int"][j], P["pre"], P["mult"], P["post"])
+                if z < 0:
+                    z = 0
+                if z > 127:
+                    z = 127
+                ys.append(z + 128)
         if i == last:
             return ys
         cur = ys
@@ -177,8 +233,16 @@ def emit_model(out, prefix, layers, params):
     out.write("// ---- %s model ----\n" % prefix)
     out.write("static const uint16_t %s_SIZES[] = {%s};\n"
               % (prefix, ", ".join([str(layers[0]["in"])] + [str(L["out"]) for L in layers])))
-    out.write("static const float %s_C1[] = {%s};\n" % (prefix, ", ".join(c_float(P["c1"]) for P in params)))
-    out.write("static const float %s_C2[] = {%s};\n" % (prefix, ", ".join(c_float(P["c2"]) for P in params)))
+    out.write("static const float %s_C1[] = {%s};\n"
+              % (prefix, ", ".join(c_float(P.get("c1", 0.0)) for P in params)))
+    out.write("static const int32_t %s_OFFSET[] = {%s};\n"
+              % (prefix, ", ".join(str(P["offset"]) for P in params)))
+    out.write("static const uint16_t %s_MULT[] = {%s};\n"
+              % (prefix, ", ".join(str(P.get("mult", 0)) for P in params)))
+    out.write("static const uint8_t %s_PRE[] = {%s};\n"
+              % (prefix, ", ".join(str(P.get("pre", 0)) for P in params)))
+    out.write("static const uint8_t %s_POST[] = {%s};\n"
+              % (prefix, ", ".join(str(P.get("post", 0)) for P in params)))
     for i, P in enumerate(params):
         out.write("static const uint8_t %s_W%d[] PROGMEM = {" % (prefix, i))
         for j, c in enumerate(P["w"]):
@@ -186,11 +250,18 @@ def emit_model(out, prefix, layers, params):
                 out.write("\n ")
             out.write("%d," % c)
         out.write("\n};\n")
-        out.write("static const float %s_B%d[] PROGMEM = {" % (prefix, i))
-        for j, v in enumerate(P["b"]):
-            if j % 8 == 0:
-                out.write("\n ")
-            out.write(c_float(v) + ",")
+        if i == n_layers - 1:
+            out.write("static const float %s_B%d[] PROGMEM = {" % (prefix, i))
+            for j, v in enumerate(P["b_float"]):
+                if j % 8 == 0:
+                    out.write("\n ")
+                out.write(c_float(v) + ",")
+        else:
+            out.write("static const int32_t %s_B%d[] PROGMEM = {" % (prefix, i))
+            for j, v in enumerate(P["b_int"]):
+                if j % 8 == 0:
+                    out.write("\n ")
+                out.write("%d," % v)
         out.write("\n};\n")
     out.write("\n")
 
@@ -262,7 +333,7 @@ def main():
     header_path = os.path.join(ARDUINO, "models_generated.h")
     with open(header_path, "w") as out:
         out.write("// Generated by tools/export_models.py from models/digits_i8.neu and models/race_i8.neu\n")
-        out.write("// and data/*.csv. Do not edit. int8 weights + fp32 biases, per-layer scales.\n")
+        out.write("// and data/*.csv. Do not edit. offset-binary int8 weights, fixed-point hidden requant.\n")
         out.write("#pragma once\n#include <avr/pgmspace.h>\n#include <stdint.h>\n\n")
         emit_model(out, "DIG", d_layers, d_kparams)
         emit_model(out, "RACE", r_layers, r_kparams)
@@ -296,14 +367,17 @@ def main():
 
     stats = {
         "input_scale": INPUT_SCALE,
+        "kernel": "offset-binary int8 MAC (dot8) + fixed-point int32 hidden requant, float last layer",
         "digits": {"arch": [L["in"] for L in d_layers] + [d_layers[-1]["out"]],
                    "params": d_params, "biases": d_biases, "macs": d_macs,
                    "act_scales": d_scales,
+                   "hidden_requant": [{"pre": P["pre"], "post": P["post"], "mult": P["mult"]} for P in d_kparams[:-1]],
                    "accuracy_float": round(d_acc_f, 2), "accuracy_int8": round(d_acc_q, 2),
                    "test_count": len(test_rows)},
         "race": {"arch": [L["in"] for L in r_layers] + [r_layers[-1]["out"]],
                  "params": r_params, "biases": r_biases, "macs": r_macs,
                  "act_scales": r_scales,
+                 "hidden_requant": [{"pre": P["pre"], "post": P["post"], "mult": P["mult"]} for P in r_kparams[:-1]],
                  "int8_laps_40s": round(r_progress, 2), "int8_on_track_pct": round(r_on, 1)},
     }
     with open(os.path.join(MODELS, "model_stats.json"), "w") as f:

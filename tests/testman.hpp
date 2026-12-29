@@ -6,6 +6,7 @@
 #include "binary.hpp"
 #include "network.hpp"
 #include "precision.hpp"
+#include "native.hpp"
 #include "parallel.hpp"
 #include "cli.hpp"
 #include "export.hpp"
@@ -27,6 +28,7 @@ namespace testman
 			{"binary", binary::binary},
 			{"network", network::network},
 			{"precision", precision::precision},
+			{"native", native_tests::native_tests},
 			{"parallel", parallel::parallel},
 			{"cli", cli::cli},
 			{"export", exporting::exporting},

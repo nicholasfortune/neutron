@@ -732,7 +732,7 @@ namespace neutron
 			}
 			if (!view.verify())
 			{
-				error = "the file failed its checksums";
+				error = "the file failed checksums or error correction";
 				return false;
 			}
 			neutron::binary::model_info info;

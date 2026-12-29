@@ -658,6 +658,48 @@ namespace binary
 			test.expect(loaded && v.verify(), "the ecc image does not verify");
 		}
 
+		// A corrupted parity byte leaves the checksums intact but must fail verification and repair
+		{
+			std::vector<uint8_t> bad = good;
+			bad[static_cast<size_t>(h.ecc_offset)] ^= 0xA5;
+			write_file(file.name(), bad);
+			neutron::binary::image v;
+			const bool loaded = v.load(file.name());
+			test.expect(loaded && !v.verify(), "a corrupted parity byte still verified");
+			neutron::binary::tensor_entry tensor;
+			test.expect(v.verify_directory() && v.entry_at(0, tensor) && v.verify_tensor(tensor), "a parity-only error broke the data checksums");
+			std::vector<uint8_t> fixed;
+			uint32_t corrected = 0;
+			const bool repaired = v.repair(fixed, corrected);
+			test.expect(repaired && corrected == 1, "repair did not correct one parity byte");
+			test.expect(fixed == good, "repair did not restore the parity byte");
+
+			uint32_t again = 0;
+			test.expect(neutron::binary::repair_bytes(fixed, again) && again == 0, "repairing a repaired image changed bytes");
+			test.expect(fixed == good, "the second repair changed the image");
+
+			neutron::binary::image check;
+			test.expect(check.parse(fixed.data(), fixed.size()) && check.verify(), "the repaired image does not verify");
+		}
+
+		// Strength 16 repairs up to eight parity bytes in one codeword too
+		{
+			std::vector<uint8_t> bad = good;
+			for (uint64_t i = 0; i < 8; i++)
+			{
+				bad[static_cast<size_t>(h.ecc_offset + i)] ^= 0x5A;
+			}
+			write_file(file.name(), bad);
+			neutron::binary::image v;
+			const bool loaded = v.load(file.name());
+			test.expect(loaded && !v.verify(), "eight corrupted parity bytes still verified");
+			std::vector<uint8_t> fixed;
+			uint32_t corrected = 0;
+			const bool repaired = v.repair(fixed, corrected);
+			test.expect(repaired && corrected == 8, "repair did not correct eight parity bytes in one codeword");
+			test.expect(fixed == good, "repair did not restore the corrupted parity bytes");
+		}
+
 		// Eight errors inside one codeword is exactly what strength 16 can repair
 		{
 			std::vector<uint8_t> bad = good;

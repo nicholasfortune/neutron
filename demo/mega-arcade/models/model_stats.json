@@ -1,5 +1,6 @@
 {
   "input_scale": 0.007874015748031496,
+  "kernel": "offset-binary int8 MAC (dot8) + fixed-point int32 hidden requant, float last layer",
   "digits": {
     "arch": [
       196,
@@ -11,6 +12,13 @@
     "macs": 13184,
     "act_scales": [
       0.019834746378614918
+    ],
+    "hidden_requant": [
+      {
+        "pre": 10,
+        "post": 14,
+        "mult": 31827
+      }
     ],
     "accuracy_float": 96.3,
     "accuracy_int8": 96.3,
@@ -29,6 +37,18 @@
     "act_scales": [
       0.016162762015992496,
       0.014777143510119797
+    ],
+    "hidden_requant": [
+      {
+        "pre": 6,
+        "post": 16,
+        "mult": 19262
+      },
+      {
+        "pre": 7,
+        "post": 15,
+        "mult": 28106
+      }
     ],
     "int8_laps_40s": 7.04,
     "int8_on_track_pct": 99.7

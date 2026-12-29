@@ -123,6 +123,23 @@ float dataset_loss(neutron::network &neural_network, const neutron::data::datase
 	}
 	return static_cast<float>(total / static_cast<double>(data.inputs.size()));
 }
+// Picks an evenly spaced subset of training inputs for auto-calibrating an execution plan.
+// Keeping this small keeps training quick even on large datasets while still covering the range.
+std::vector<std::vector<float>> calibration_subset(const std::vector<std::vector<float>> &inputs, size_t limit = 128)
+{
+	if (inputs.size() <= limit)
+	{
+		return inputs;
+	}
+	std::vector<std::vector<float>> subset;
+	subset.reserve(limit);
+	for (size_t i = 0; i < limit; i++)
+	{
+		const size_t index = (i * inputs.size()) / limit;
+		subset.push_back(inputs[index]);
+	}
+	return subset;
+}
 // Splits a comma separated list of class labels, trimming surrounding whitespace
 bool split_labels(const std::string &text, std::vector<std::string> &out)
 {
@@ -171,6 +188,7 @@ struct train_settings
 	std::string validation; // -val: CSV to score after every epoch and pick the best checkpoint
 	bool save_best = false; // -save-best: write the best validation epoch instead of the last
 	bool shuffle = false;   // -shuffle: reshuffle the sample order every epoch, seeded
+	bool no_plan = false;   // -no-plan: do not embed an integer execution plan
 	std::string load;       // -load: existing .neu to continue training from
 	std::string labels_text;
 	bool labels_given = false;
@@ -484,7 +502,21 @@ bool train(const std::vector<char *> &arguments, const train_settings &settings)
 	save.info.training.samples = static_cast<uint32_t>(data.inputs.size());
 
 	neutron::network &to_save = use_best ? best_network : neural_network;
-	to_save.save_network(arguments[1], save);
+	const bool wants_plan = !settings.no_plan && !neutron::binary::dtype_is_float(save.weights_dtype);
+	if (wants_plan)
+	{
+		std::string plan_error;
+		if (!to_save.save_network_with_plan(arguments[1], save, calibration_subset(data.inputs), &plan_error))
+		{
+			std::cerr << "train: failed to build the integer execution plan: " << plan_error
+					  << " (use -no-plan to save without one)\n";
+			return false;
+		}
+	}
+	else
+	{
+		to_save.save_network(arguments[1], save);
+	}
 	if (!std::filesystem::exists(arguments[1]))
 	{
 		std::cerr << "train: failed to write \"" << arguments[1] << "\"\n";
@@ -503,6 +535,10 @@ bool train(const std::vector<char *> &arguments, const train_settings &settings)
 	if (has_validation)
 	{
 		println("best validation: epoch " + std::to_string(best_epoch) + "/" + std::to_string(epochs) + ", val loss " + std::to_string(best_val_loss) + ", val accuracy " + std::to_string(best_val_accuracy));
+	}
+	if (wants_plan)
+	{
+		println("execution plan: embedded for native integer inference");
 	}
 	println("training time: " + std::to_string(training_seconds) + " s");
 	return true;
@@ -632,6 +668,61 @@ bool run_calibrate(const std::vector<char *> &arguments, const train_settings &s
 	println("loss: " + neutron::reporting::fixed_number(fit.loss_before) + " -> " + neutron::reporting::fixed_number(fit.loss_after));
 	println("accuracy: " + neutron::reporting::fixed_number(fit.accuracy_before) + " -> " + neutron::reporting::fixed_number(fit.accuracy_after));
 	println("wrote \"" + settings.out_path + "\" (elapsed " + std::to_string(seconds) + " s)");
+	return true;
+}
+
+// Calibrates and embeds an integer execution plan into a copy of an existing .neu file. The
+// stored tensor bytes are copied verbatim; only tag 13 metadata and the layout change.
+bool run_quantise(const std::vector<char *> &arguments, const train_settings &settings)
+{
+	if (settings.out_path.empty())
+	{
+		std::cerr << "quantise: needs -out \"planned.neu\"\n";
+		return false;
+	}
+	neutron::binary::image view;
+	if (!view.load(arguments[0]) || !view.verify())
+	{
+		std::cerr << "quantise: \"" << arguments[0] << "\" is not a valid v3 neutron file\n";
+		return false;
+	}
+	neutron::network neural_network = neutron::network::from_bytes(view.data, view.size);
+	if (neural_network.layers.empty())
+	{
+		std::cerr << "quantise: \"" << arguments[0] << "\" is not a readable network\n";
+		return false;
+	}
+	const size_t input_size = neural_network.layers.front().input_size;
+	const size_t output_size = neural_network.layers.back().output_size;
+	neutron::data::dataset data;
+	if (!neutron::data::read_csv(arguments[1], input_size, output_size, data))
+	{
+		return false;
+	}
+	const std::vector<std::vector<float>> &calibration = data.inputs;
+	neutron::binary::execution_plan plan;
+	std::string error;
+	if (!neutron::make_execution_plan(view, neural_network, calibration, plan, error))
+	{
+		std::cerr << "quantise: " << error << "\n";
+		return false;
+	}
+	if (!neutron::binary::write_image_with_plan(settings.out_path.c_str(), view, plan, error))
+	{
+		std::cerr << "quantise: " << error << "\n";
+		return false;
+	}
+
+	std::vector<uint32_t> sizes;
+	sizes.push_back(static_cast<uint32_t>(input_size));
+	for (const neutron::network::layer &current : neural_network.layers)
+	{
+		sizes.push_back(current.output_size);
+	}
+	println("planned " + describe_layers(sizes) + " on " + std::to_string(calibration.size()) + " calibration samples");
+	println("execution plan: " + std::to_string(plan.layers.size()) + " layers, input scale " + std::to_string(plan.input_scale));
+	println("stored tensor bytes unchanged");
+	println("wrote \"" + settings.out_path + "\"");
 	return true;
 }
 
@@ -766,6 +857,7 @@ void help()
 	println("        -val <file>                 CSV scored after every epoch: prints val loss and accuracy, tracks the best epoch");
 	println("        -save-best                  with -val, writes the best validation epoch instead of the last");
 	println("        -shuffle                    reshuffles the sample order every epoch (seeded)");
+	println("        -no-plan                    do not embed an integer execution plan (tag 13) in the model");
 	println("        -load <file>                continue training or fine-tune an existing .neu model");
 	println("        -labels <a,b,c>             class labels stored in the model (one per output, or two for a single output)");
 	println("        -preprocess <text>          free text stored in the model describing how inputs are prepared");
@@ -787,6 +879,11 @@ void help()
 	println("        Fits p = softmax(logits / temperature + bias) by cross-entropy and stores it in the model metadata");
 	println("        Works on models with two or more outputs; the stored parameters are used by \"eval -calibrated\" and export");
 	println("");
+	println("    quantise model.neu samples.csv -out planned.neu");
+	println("        Adds an execution plan (metadata tag 13) to an integer model for native fixed-point inference");
+	println("        The tensor bytes are copied unchanged; samples pick per-layer activation scales");
+	println("");
+
 	println("    export \"model.neu\" \"model.h\" -calibrate \"data.csv\"");
 	println("        Writes an integer copy of a model as a C header of flash tables for neutron_mcu.hpp");
 	println("        Include neutron_mcu.hpp first, then the header, and call neutron_model_layers()");
@@ -800,7 +897,7 @@ void help()
 	println("        \033[1mex:\033[0m neutroncli export \"xor.neu\" \"xor_model.h\" -calibrate \"xor.csv\" -bits 8 -vectors \"xor.csv\"");
 	println("");
 	println("    verify \"file-name\"");
-	println("        Checks the header, the directory and every tensor against their checksums");
+	println("        Checks the header, the directory, every tensor against their checksums and any ECC parity");
 	println("");
 	println("    repair \"file-name\" \"output-file\"");
 	println("        Uses the error correction parity of a file to write a repaired copy");
@@ -876,6 +973,10 @@ int main(int argc, char **argv)
 			else if (flag == "-shuffle")
 			{
 				settings.shuffle = true;
+			}
+			else if (flag == "-no-plan")
+			{
+				settings.no_plan = true;
 			}
 			else if (flag == "-save-best")
 			{
@@ -1179,6 +1280,23 @@ int main(int argc, char **argv)
 			exit_code = run_calibrate(arguments, settings) ? 0 : 1;
 		}
 	}
+	else if (cmd == "quantise")
+	{
+		if (arguments.size() < 2)
+		{
+			std::cerr << "quantise: needs \"model.neu\" and \"samples.csv\"\n";
+			exit_code = 1;
+		}
+		else if (settings.out_path.empty())
+		{
+			std::cerr << "quantise: needs -out \"planned.neu\"\n";
+			exit_code = 1;
+		}
+		else
+		{
+			exit_code = run_quantise(arguments, settings) ? 0 : 1;
+		}
+	}
 	else if (cmd == "export")
 	{
 		if (arguments.size() < 2)
@@ -1325,6 +1443,14 @@ int main(int argc, char **argv)
 				}
 			}
 
+			neutron::binary::image plan_view;
+			neutron::binary::execution_plan plan;
+			if (plan_view.load(arguments[0]) && neutron::binary::read_execution_plan(plan_view, plan))
+			{
+				println("execution plan: " + std::to_string(plan.layers.size()) + " layers, input scale " + std::to_string(plan.input_scale) + ", native integer inference ready");
+				println("");
+			}
+
 			neutron::network neural_network = neutron::network::read_network(arguments[0]);
 			if (neural_network.layers.empty())
 			{
@@ -1354,6 +1480,7 @@ int main(int argc, char **argv)
 			else
 			{
 				const bool directory_ok = view.verify_directory();
+				const bool parity_ok = view.verify_ecc();
 				int failed_tensors = 0;
 				for (uint32_t i = 0; i < view.head.map_count; i++)
 				{
@@ -1368,7 +1495,11 @@ int main(int argc, char **argv)
 				std::cout << "directory: " << (directory_ok ? "ok" : "FAILED") << "\n";
 				std::cout << "tensors: " << (failed_tensors == 0 ? "ok" : std::to_string(failed_tensors) + " failed") << " of " << view.head.map_count << "\n";
 				std::cout << "ecc: " << (view.head.ecc_scheme == neutron::binary::ecc_reed_solomon ? "reed-solomon, strength " + std::to_string(view.head.ecc_strength) : "none") << "\n";
-				exit_code = (directory_ok && failed_tensors == 0) ? 0 : 1;
+				if (view.head.ecc_scheme == neutron::binary::ecc_reed_solomon)
+				{
+					std::cout << "parity: " << (parity_ok ? "ok" : "FAILED") << "\n";
+				}
+				exit_code = (directory_ok && failed_tensors == 0 && parity_ok) ? 0 : 1;
 			}
 		}
 	}

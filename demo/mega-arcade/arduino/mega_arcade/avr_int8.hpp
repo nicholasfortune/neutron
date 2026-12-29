@@ -8,14 +8,18 @@
 // (avr-gcc at -Os calls __mulhi3 for int8*int8), activations and weights are stored
 // offset-binary: u = x + 128, v = q + 128, both uint8 (0..255). Then per neuron:
 //
-//   sum(x*q) - zp*sum(x) = sum(u*v) - (128+zp)*sum(u) - 128*(sum_row(q) + zp*n)
+//   sum(x*q) - zp*sum(x) = sum(u*v) - (128+zp)*sum(u) - 128*(sum_row(q) - zp*n)
 //
-// The constant term is folded into an adjusted bias by tools/export_models.py, so
-// the kernel computes, with uint32 accumulate and float requantisation:
+// tools/export_models.py folds the row term into an integer adjusted bias and emits
+// a fixed-point requantisation for every hidden layer. With t = sum(u*v) - (128+zp)*sum(u):
 //
-//   z = b[j] + c1 * sum(u*v) - c2 * sum(u)
-//   hidden layers:  y = round(clamp(z, 0, 127)) stored back as y + 128
-//   last layer:     linear, returned as raw floats
+//   hidden layers:  z = requant(t + b_acc[j], pre, mult, post), clamp to [0, 127],
+//                   stored back offset-binary as z + 128
+//   last layer:     linear, b_float[j] + c1 * t, returned as raw floats
+//
+// The old kernel did the hidden layer maths in soft-float; on an ATmega2560 each
+// float multiply/add/conversion is a library call, so the integer requant path is
+// much faster while keeping the same calibrated int8 activations.
 
 #include <Arduino.h>
 #include <avr/pgmspace.h>
@@ -23,26 +27,65 @@
 
 namespace avrnn
 {
-	// Unsigned 8x8 -> 16 multiply in one AVR MUL. Inline asm because avr-gcc at -Os
-	// otherwise turns 8-bit multiplies into a __umulhisi3 library call, and the
-	// obvious C cast sign-extends the result (int is 16-bit signed on AVR).
-	static inline uint16_t mul8u(uint8_t a, uint8_t b)
+	// Tight uint8 dot product: one MUL per MAC, X = RAM activations, Z = PROGMEM
+	// offset-binary weights, 32-bit accumulator. The loop is written in asm so the
+	// compiler cannot spill the pointers or accumulator inside the inner loop.
+	static inline uint32_t dot8(const uint8_t *cur, const uint8_t *weights, uint8_t count)
 	{
-		uint16_t r;
-		asm volatile("mul %A1, %A2" "\n\t" "movw %A0, r0" "\n\t" "clr __zero_reg__"
-			     : "=&r"(r) : "r"(a), "r"(b) : "r0", "r1");
-		return r;
+		uint32_t acc = 0;
+		asm volatile(
+			"  clr %A[acc]" "\n\t"
+			"  clr %B[acc]" "\n\t"
+			"  clr %C[acc]" "\n\t"
+			"  clr %D[acc]" "\n\t"
+			"  tst %[count]" "\n\t"
+			"  breq 2f" "\n\t"
+			"1:" "\n\t"
+			"  ld r0, X+" "\n\t"
+			"  lpm r1, Z+" "\n\t"
+			"  mul r0, r1" "\n\t"
+			"  add %A[acc], r0" "\n\t"
+			"  adc %B[acc], r1" "\n\t"
+			"  eor r1, r1" "\n\t"
+			"  adc %C[acc], r1" "\n\t"
+			"  adc %D[acc], r1" "\n\t"
+			"  dec %[count]" "\n\t"
+			"  brne 1b" "\n\t"
+			"2:" "\n\t"
+			: [acc] "=&r"(acc), [count] "+r"(count)
+			: [cur] "x"(cur), [weights] "z"(weights)
+			: "r0", "r1");
+		return acc;
 	}
 
 	struct layer
 	{
 		const uint8_t *w;   // PROGMEM offset-binary weights (q + 128), row-major [j*in + k]
-		const float *b;     // PROGMEM adjusted bias (divided by Sy for hidden layers)
-		float c1;           // Sx * Sw / Sy
-		float c2;           // Sx * Sw * (128 + zp) / Sy
+		const void *b;      // PROGMEM int32_t b_acc for hidden layers, float b_float for the last
+		float c1;           // last layer only: Sx * Sw
+		int32_t offset;     // 128 + zp
+		uint16_t mult;      // hidden layers: fixed-point requantisation multiplier
+		uint8_t pre;        // hidden layers: accumulator right shift before the multiply
+		uint8_t post;       // hidden layers: product right shift after the multiply
 		uint16_t in;
 		uint16_t out;
 	};
+
+	// Same rounding fixed-point requantisation as neutron::quantised_model: round
+	// positives and negatives to nearest with a half-shift, then multiply and shift.
+	static inline int32_t requantise(int32_t value, uint16_t mult, uint8_t pre, uint8_t post)
+	{
+		if (pre > 0)
+		{
+			value = (value + (int32_t)(1UL << (pre - 1))) >> pre;
+		}
+		value = (int32_t)(value * (int32_t)mult);
+		if (post > 0)
+		{
+			value = (value + (int32_t)(1UL << (post - 1))) >> post;
+		}
+		return value;
+	}
 
 	inline uint8_t forward(const layer *layers, uint8_t count, const int8_t *input,
 			       float *out, uint8_t *bufa, uint8_t *bufb)
@@ -58,42 +101,39 @@ namespace avrnn
 		for (uint8_t l = 0; l < count; l++)
 		{
 			const layer &L = layers[l];
-			uint32_t usum = 0;
+			uint16_t usum = 0;
 			for (uint16_t k = 0; k < L.in; k++)
 			{
 				usum += cur[k];
 			}
-			const float base = L.c2 * (float)usum;
-
-			if (l == count - 1)
-			{
-				for (uint16_t j = 0; j < L.out; j++)
-				{
-					const uint8_t *wp = L.w + (uint32_t)j * L.in;
-					uint32_t acc = 0;
-					for (uint16_t k = 0; k < L.in; k++)
-					{
-						acc += mul8u(cur[k], pgm_read_byte(wp + k));
-					}
-					out[j] = pgm_read_float(&L.b[j]) + L.c1 * (float)acc - base;
-				}
-				return count;
-			}
+			const int32_t base = L.offset * (int32_t)usum;
+			const bool last = (l == count - 1);
 
 			for (uint16_t j = 0; j < L.out; j++)
 			{
 				const uint8_t *wp = L.w + (uint32_t)j * L.in;
-				uint32_t acc = 0;
-				for (uint16_t k = 0; k < L.in; k++)
+				const uint32_t acc = dot8(cur, wp, (uint8_t)L.in);
+				const int32_t t = (int32_t)acc - base;
+				if (last)
 				{
-					acc += mul8u(cur[k], pgm_read_byte(wp + k));
+					const float *bf = (const float *)L.b;
+					out[j] = pgm_read_float(&bf[j]) + L.c1 * (float)t;
 				}
-				float z = pgm_read_float(&L.b[j]) + L.c1 * (float)acc - base;
-				if (z < 0.0f)
-					z = 0.0f;
-				if (z > 127.0f)
-					z = 127.0f;
-				nxt[j] = (uint8_t)(z + 0.5f) + 128;
+				else
+				{
+					const int32_t *bi = (const int32_t *)L.b;
+					const int32_t b_acc = (int32_t)pgm_read_dword(&bi[j]);
+					int32_t z = requantise(t + b_acc, L.mult, L.pre, L.post);
+					if (z < 0)
+						z = 0;
+					if (z > 127)
+						z = 127;
+					nxt[j] = (uint8_t)(z + 128);
+				}
+			}
+			if (last)
+			{
+				return count;
 			}
 			cur = nxt;
 			nxt = (nxt == bufa) ? bufb : bufa;

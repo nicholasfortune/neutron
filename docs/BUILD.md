@@ -99,7 +99,7 @@ my_network.forward_pass(some_input, prediction); // reuses prediction's buffers
 With a workspace the training and inference loops still allocate nothing after the first call; what remains on the heap is the network's own weight and bias vectors.
 
 ### Reduced-precision models
-The `dtype` in a `.neu` file is storage only: `read_network` decodes every tensor into floats and all the maths is float, so on a target with no FPU narrow weights make the file smaller but run no faster. The models below are the way to run inference at another precision. Both families are built from a trained `network`, keep everything in the chosen precision with the same `build` / `forward` / `forward_pass` shape, allocate nothing once built, and take a caller-provided scratch buffer (`scratch_size()` values, reusable between calls).
+`read_network` decodes every tensor into floats, so for the float reference path the `dtype` in a `.neu` file is storage only: narrow weights make the file smaller but are expanded before any maths runs. For integer files, an optional execution plan (metadata tag 13) lets `native_model<4|8|16>` run the stored affine weight codes directly at fixed point without decoding or re-quantising them; `train` embeds a plan automatically for integer weight dtypes unless `-no-plan` is passed, and `neutroncli quantise` adds one to an existing model. Files with no plan still work through `read_network`, or by building a `quantised_model` from the decoded network. The models below keep everything in the chosen precision with the same `forward` / `forward_pass` shape, allocate nothing once built, and take a caller-provided scratch buffer (`scratch_size()` values, reusable between calls).
 
 **Integer models** (`quantised_model<WeightBits>`, aliases `int4_model`, `int8_model`, `int16_model`): integer weights and activations, a wide integer accumulator and one fixed-point requantisation per layer, with no float arithmetic in the inner loop. On an AVR an 8 bit multiply is two cycles against dozens for a soft float multiply, which is where the speed comes from. Weights, activations and biases are symmetric around zero (no zero point), which keeps the inner loop to one multiply and one add per weight at the cost of about a bit of precision. `build()` needs a few sample inputs: it runs one float forward pass each to measure every layer's activation range. Activation scales are per layer; weight scales are per output neuron, so a neuron whose weights are small keeps its code range instead of losing bits to a larger neighbour — worth a quarter of the error for 4 bit XOR (0.08 against 0.32 with one scale per layer). Each neuron carries its own multiplier (two bytes for the 4 and 8 bit models) and two shift counts for that.
 
@@ -121,6 +121,30 @@ model.quantise_input(some_input, code_in);
 model.forward(code_in, code_out, scratch);   // integer only, allocates nothing
 float prediction = model.dequantise_output(code_out[0]);
 ```
+
+**Native `.neu` integer models** (`native_model<WeightBits>`, aliases `native_int4_model`, `native_int8_model`, `native_int16_model`): load an integer `.neu` file that carries a tag 13 execution plan and run its **stored** affine weight bytes directly. The stored tensor codes are copied verbatim (int4/uint4 packed nibbles, int8/uint8, or int16), the plan supplies activation scales, integer biases and per-neuron requantisation, and `forward()` does no floating point and allocates nothing. The plan's per-layer CRC-32 values tie it to the stored weight and bias bytes, so a missing, corrupt or mismatched plan makes `load()` fail; callers can then fall back to `read_network` or build a `quantised_model` from the float network. A softmax model is run as linear logits (`forward()` returns logit codes; `forward_pass()` returns probabilities).
+
+```cpp
+neutron::native_int8_model model;             // or native_int4_model / native_int16_model
+if (!model.load("model.neu"))
+{
+    // no execution plan (or it does not match): fall back to read_network / quantised_model
+}
+int8_t code_in[2];                           // Model::code_type, model.input_size() values
+int8_t code_out[1];                          // model.output_size() values
+int8_t scratch[8];                           // model.scratch_size() values, reusable between calls
+model.quantise_input(some_input, code_in);
+model.forward(code_in, code_out, scratch);   // integer only, stored weights, no float arithmetic
+float prediction = model.dequantise_output(code_out[0]);
+```
+
+`neutroncli train` embeds the plan automatically when `-dtype` is an integer format (calibrating on a small evenly spaced subset of the training CSV) unless `-no-plan` is passed. For an existing model:
+
+```bash
+neutroncli quantise "model.neu" "samples.csv" -out "model_planned.neu"
+```
+
+This writes the same tensor bytes with the plan added/replaced in tag 13, preserving checksums, ECC and all other metadata. From the library, `network::save_bytes_with_plan()` / `save_network_with_plan()` do the same for a trained network, and `binary::make_execution_plan()` + `binary::build_image_with_plan()` add or replace a plan on an existing image.
 
 **Floating models** (`float_model<float_format::fp32|fp16|bf16>`, aliases `fp32_model`, `fp16_model`, `bf16_model`): weights, biases and activations are stored in the chosen format (half the memory for fp16 and bf16) and every multiply and add is rounded to it. The arithmetic runs in the format's own scalar type where the compiler has one (`_Float16`, `__bf16`) and in `float` otherwise, rounding through the exact codecs so results repeat on every target (define `NEUTRON_NO_FLOAT16` / `NEUTRON_NO_BFLOAT16` to force the fallback). A 32 bit FPU, which is what most microcontrollers have, is fastest with fp32, and the library's normal path is already float-only; pick fp16 or bf16 when memory matters or when the core has half precision arithmetic. There is nothing to calibrate: `build(network)` copies the weights.
 
@@ -146,7 +170,7 @@ For both families `forward()` is the embedded entry point and the float in, floa
 
 `neutroncli export "model.neu" "model.h" -calibrate "data.csv" -vectors "test.csv" -bits 8`
 
-- `-calibrate` is the sample set the integer model's activation scales are measured on (the training CSV, or a representative slice of it); it is required because a `.neu` file holds no calibration data.
+- `-calibrate` is the sample set the export's symmetric per-row integer model's activation scales are measured on (the training CSV, or a representative slice of it); it is still required even when the `.neu` file carries a tag 13 plan, because export builds its own `quantised_model` layout rather than reusing the native plan.
 - `-bits 4|8|16` picks the integer width (default 8).
 - `-vectors` adds golden vectors: the quantised inputs plus the output codes the desktop model produces for them, so the sketch can check its parity and accuracy on the board with no host.
 
@@ -193,7 +217,7 @@ That prints `golden vectors matched: 4/4` (the sketch takes 4.8 KB of flash and 
 
 The CSV is comma separated numbers, one sample per line, with an optional header line. The first layer size is how many input columns there are and the last is how many output columns there are. Hidden layers are ReLU, the output layer is linear unless you pass `-output softmax` (classification) or `-output relu`.
 
-- `-dtype fp16|int8|int4|...` stores the weights in that format. Biases stay fp32 unless you also pass `-bias-dtype`, because quantised biases wreck calibrated outputs for barely any size saving.
+- `-dtype fp16|int8|int4|...` stores the weights in that format. Biases stay fp32 unless you also pass `-bias-dtype`, because quantised biases wreck calibrated outputs for barely any size saving. Integer weight dtypes embed an execution plan (tag 13) automatically, calibrated on a small evenly spaced subset of the training CSV; `-no-plan` leaves it out, and `neutroncli quantise "model.neu" "samples.csv" -out "planned.neu"` adds or replaces one later without changing any tensor bytes.
 - `-ecc 16` adds Reed-Solomon error correction, even numbers 2 to 254 are good strengths.
 - `-name` and `-desc` save a name and description inside the file.
 - `-epochs`, `-lr` and `-seed` do what you think. The seed that was used is always printed, so any run can be repeated.
@@ -203,7 +227,7 @@ The CSV is comma separated numbers, one sample per line, with an optional header
 - `-load "old.neu"` continues training or fine-tunes an existing model. The layer sizes become optional and must match the loaded network; its name, description, labels and preprocessing note are kept unless overridden. Training metadata describes the new run, and any old calibration is dropped as stale.
 - `-labels "cat,dog,bird"` stores class labels (one per output, or two for a single output classifier). `-preprocess "x/255"` stores a note on how inputs are prepared. The training CSV's CRC-32 and byte length fingerprint the dataset automatically.
 
-Afterwards `neutroncli forward "model.neu" 0.1 0.2 0.3 0.4` runs a prediction, `neutroncli verify "model.neu"` checks every checksum, `neutroncli repair "broken.neu" "fixed.neu"` uses the error correction parity to write a repaired copy, and `neutroncli read "model.neu"` prints the metadata and weights. `neutroncli read --json "model.neu"` prints one JSON object instead: format version, ECC details, architecture with activation names, every metadata field (training, labels, preprocessing, dataset fingerprint, calibration) and the tensor map with dtypes, sizes, scales and checksums.
+Afterwards `neutroncli forward "model.neu" 0.1 0.2 0.3 0.4` runs a prediction, `neutroncli verify "model.neu"` checks every checksum and any ECC parity, `neutroncli repair "broken.neu" "fixed.neu"` uses the error correction parity to write a repaired copy, and `neutroncli read "model.neu"` prints the metadata and weights. `neutroncli read --json "model.neu"` prints one JSON object instead: format version, ECC details, architecture with activation names, every metadata field (training, labels, preprocessing, dataset fingerprint, calibration) and the tensor map with dtypes, sizes, scales and checksums.
 
 ### Classification, evaluation and calibration
 

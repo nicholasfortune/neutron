@@ -247,7 +247,7 @@ async function refreshStatus() {
       $("footerInfo").textContent =
         "Arduino Mega 2560 · " + (s.version || "") +
         " · requests served: " + s.requests + " · race " + s.stats.race.arch.join("-") + " · digits " + s.stats.digits.arch.join("-") +
-        " · int8 activations calibrated per layer";
+        " · int8 activations · fixed-point hidden requant";
     } else {
       pill.textContent = "● offline · " + (s.error || "no Mega");
       pill.className = "pill-off";
@@ -255,10 +255,10 @@ async function refreshStatus() {
     }
     const r = s.stats.race, d = s.stats.digits;
     $("raceArch").textContent = r.arch.join("-") + " relu/relu/linear";
-    $("raceParams").textContent = r.params + " codes · " + r.biases + " fp32 biases (" + (r.params + r.biases * 4) + " B flash)";
+    $("raceParams").textContent = r.params + " codes · " + r.biases + " 4-byte biases (" + (r.params + r.biases * 4) + " B flash)";
     $("raceMacs").textContent = r.macs;
     $("digArch").textContent = d.arch.join("-") + " relu/linear";
-    $("digParams").textContent = d.params + " codes · " + d.biases + " fp32 biases (" + (d.params + d.biases * 4) + " B flash)";
+    $("digParams").textContent = d.params + " codes · " + d.biases + " 4-byte biases (" + (d.params + d.biases * 4) + " B flash)";
     $("digMacs").textContent = d.macs;
   } catch (e) {
     $("statusPill").textContent = "● bridge unreachable";

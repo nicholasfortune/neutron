@@ -1,8 +1,8 @@
 // Mega Arcade firmware for the Arduino Mega 2560
 // -----------------------------------------------
 // Hosts both Neutron-trained int8 models as the inference agent for the web pages:
-//   * race pilot   10-24-12-2  int8 weights (10 sensors -> steer, throttle)
-//   * digit reader 196-48-10   int8 weights (14x14 pixels -> 10 logits)
+//   * race pilot   10-32-16-2  int8 weights (10 sensors -> steer, throttle)
+//   * digit reader 196-64-10   int8 weights (14x14 pixels -> 10 logits)
 // plus an on-board float training benchmark ('B').
 //
 // Serial protocol (115200 baud, binary, little-endian):
@@ -12,7 +12,8 @@
 //   'D' + 196 int8 pixels   -> 'd' + 10 * int16 logit*1000 + uint16 us
 //   'B'                     -> ASCII benchmark lines, then "OK\n"
 //
-// int8 activations with per-layer calibrated scales; see avr_int8.hpp.
+// int8 activations with per-layer calibrated scales; hidden layers requantise in
+// fixed point instead of soft-float; see avr_int8.hpp.
 
 #include <stdlib.h>
 #include <string.h>
@@ -34,12 +35,12 @@ static float outbuf[10];
 
 static void build_layers()
 {
-	dig_layers[0] = {DIG_W0, DIG_B0, DIG_C1[0], DIG_C2[0], DIG_SIZES[0], DIG_SIZES[1]};
-	dig_layers[1] = {DIG_W1, DIG_B1, DIG_C1[1], DIG_C2[1], DIG_SIZES[1], DIG_SIZES[2]};
+	dig_layers[0] = {DIG_W0, DIG_B0, DIG_C1[0], DIG_OFFSET[0], DIG_MULT[0], DIG_PRE[0], DIG_POST[0], DIG_SIZES[0], DIG_SIZES[1]};
+	dig_layers[1] = {DIG_W1, DIG_B1, DIG_C1[1], DIG_OFFSET[1], DIG_MULT[1], DIG_PRE[1], DIG_POST[1], DIG_SIZES[1], DIG_SIZES[2]};
 
-	race_layers[0] = {RACE_W0, RACE_B0, RACE_C1[0], RACE_C2[0], RACE_SIZES[0], RACE_SIZES[1]};
-	race_layers[1] = {RACE_W1, RACE_B1, RACE_C1[1], RACE_C2[1], RACE_SIZES[1], RACE_SIZES[2]};
-	race_layers[2] = {RACE_W2, RACE_B2, RACE_C1[2], RACE_C2[2], RACE_SIZES[2], RACE_SIZES[3]};
+	race_layers[0] = {RACE_W0, RACE_B0, RACE_C1[0], RACE_OFFSET[0], RACE_MULT[0], RACE_PRE[0], RACE_POST[0], RACE_SIZES[0], RACE_SIZES[1]};
+	race_layers[1] = {RACE_W1, RACE_B1, RACE_C1[1], RACE_OFFSET[1], RACE_MULT[1], RACE_PRE[1], RACE_POST[1], RACE_SIZES[1], RACE_SIZES[2]};
+	race_layers[2] = {RACE_W2, RACE_B2, RACE_C1[2], RACE_OFFSET[2], RACE_MULT[2], RACE_PRE[2], RACE_POST[2], RACE_SIZES[2], RACE_SIZES[3]};
 }
 
 static int free_ram()
@@ -263,6 +264,7 @@ static void print_info()
 	Serial.print(DIG_SIZES[1]);
 	Serial.print('-');
 	Serial.println(DIG_SIZES[2]);
+	Serial.println(F("kernel=int8-dot8+fixed-point-requant"));
 	Serial.print(F("free_ram="));
 	Serial.println(free_ram());
 	Serial.println(F("OK"));

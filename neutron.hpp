@@ -1292,6 +1292,7 @@ namespace neutron
 		constexpr uint16_t tag_calibration = 10; // f32 temperature, u32 count, f32 bias[count]
 		constexpr uint16_t tag_preprocessing = 11; // utf-8 text
 		constexpr uint16_t tag_dataset = 12;    // u32 crc32 of the training csv, u64 bytes
+		constexpr uint16_t tag_execution_plan = 13; // fixed-point execution plan for stored integer weights
 
 		struct metadata_record
 		{
@@ -1368,6 +1369,422 @@ namespace neutron
 			}
 			return false;
 		}
+		// ---------- execution plan ----------
+		// Optional metadata (tag 13) that gives integer-file inference the fixed-point parameters
+		// it cannot get from the stored weight bytes alone: activation scales, integer biases and
+		// per-neuron requantisation. The tensor bytes are untouched; the plan only describes how
+		// to run the stored affine weights at a chosen weight width.
+
+		inline bool execution_plan_weight_bits(dtype type, int &bits)
+		{
+			switch (type)
+			{
+			case dtype::int4:
+			case dtype::uint4:
+				bits = 4;
+				return true;
+			case dtype::int8:
+			case dtype::uint8:
+				bits = 8;
+				return true;
+			case dtype::int16:
+				bits = 16;
+				return true;
+			default:
+				return false;
+			}
+		}
+
+		namespace plan_detail
+		{
+			// Same fixed-point requantisation search as quantised_model, parameterised by width.
+			inline void choose_requant(int weight_bits, double ratio, double bound, uint8_t &pre_shift_out, uint8_t &post_shift_out, uint64_t &multiplier_out)
+			{
+				int pre_shift = 0;
+				int post_shift = 0;
+				uint64_t multiplier = 1;
+				if (weight_bits == 16)
+				{
+					while (bound / std::ldexp(1.0, pre_shift) > 1073741824.0 && pre_shift < 60)
+					{
+						pre_shift++;
+					}
+					double scaled = ratio * std::ldexp(1.0, pre_shift);
+					while (scaled > 1073741824.0 && pre_shift < 60)
+					{
+						pre_shift++;
+						scaled *= 0.5;
+					}
+					while (scaled < 536870912.0 && post_shift < 60)
+					{
+						post_shift++;
+						scaled *= 2.0;
+					}
+					const long long rounded = std::llround(scaled);
+					if (rounded < 1)
+					{
+						multiplier = 1;
+					}
+					else if (rounded > 1073741824LL)
+					{
+						multiplier = 1073741824ULL;
+					}
+					else
+					{
+						multiplier = static_cast<uint64_t>(rounded);
+					}
+				}
+				else
+				{
+					while (bound / std::ldexp(1.0, pre_shift) > 32000.0 && pre_shift < 30)
+					{
+						pre_shift++;
+					}
+					double scaled = ratio * std::ldexp(1.0, pre_shift);
+					while (scaled > 60000.0 && pre_shift < 30)
+					{
+						pre_shift++;
+						scaled *= 0.5;
+					}
+					while (scaled < 16384.0 && post_shift < 30)
+					{
+						post_shift++;
+						scaled *= 2.0;
+					}
+					const long rounded = std::lround(scaled);
+					if (rounded < 1)
+					{
+						multiplier = 1;
+					}
+					else if (rounded > 65535)
+					{
+						multiplier = 65535;
+					}
+					else
+					{
+						multiplier = static_cast<uint64_t>(rounded);
+					}
+				}
+				pre_shift_out = static_cast<uint8_t>(pre_shift);
+				post_shift_out = static_cast<uint8_t>(post_shift);
+				multiplier_out = multiplier;
+			}
+		}
+
+		struct execution_plan_layer
+		{
+			uint32_t input_size = 0;
+			uint32_t output_size = 0;
+			uint8_t weight_type = 0; // dtype code; int4, uint4, int8, uint8 or int16
+			uint8_t activation = 0;  // stored activation code, for validation and softmax handling
+			float input_scale = 0.0f;
+			float output_scale = 0.0f;
+			float weight_scale = 0.0f;
+			int32_t weight_zero_point = 0;
+			uint32_t weight_crc32 = 0;
+			uint32_t bias_crc32 = 0;
+			std::vector<int64_t> biases;       // accumulator units
+			std::vector<uint64_t> multipliers; // per neuron requantisation multiplier
+			std::vector<uint8_t> pre_shifts;
+			std::vector<uint8_t> post_shifts;
+		};
+
+		struct execution_plan
+		{
+			uint32_t input_size = 0;
+			float input_scale = 0.0f;
+			std::vector<execution_plan_layer> layers;
+		};
+
+		inline bool encode_execution_plan(const execution_plan &plan, std::vector<uint8_t> &out, std::string &error)
+		{
+			error.clear();
+			out.clear();
+			if (!std::isfinite(plan.input_scale) || plan.input_scale <= 0.0f)
+			{
+				error = "the input scale must be finite and positive";
+				return false;
+			}
+			if (plan.input_size == 0 || plan.layers.empty() || plan.layers.size() > 65535)
+			{
+				error = "the plan has no layers or too many layers";
+				return false;
+			}
+
+			out.reserve(20);
+			uint8_t field[8] = {0};
+			auto add_u32 = [&](uint32_t value) { put_u32(field, value); out.insert(out.end(), field, field + 4); };
+			auto add_f32 = [&](float value) { put_f32(field, value); out.insert(out.end(), field, field + 4); };
+			add_u32(1);
+			add_u32(plan.input_size);
+			add_f32(plan.input_scale);
+			add_u32(static_cast<uint32_t>(plan.layers.size()));
+			add_u32(0);
+
+			for (size_t i = 0; i < plan.layers.size(); i++)
+			{
+				const execution_plan_layer &layer = plan.layers[i];
+				int bits = 0;
+				if (layer.input_size == 0 || layer.output_size == 0 || !execution_plan_weight_bits(static_cast<dtype>(layer.weight_type), bits))
+				{
+					error = "layer " + std::to_string(i) + " has unsupported dimensions or weight dtype";
+					return false;
+				}
+				if (layer.activation > static_cast<uint8_t>(helper::activation_type::softmax))
+				{
+					error = "layer " + std::to_string(i) + " has an unknown activation";
+					return false;
+				}
+				if (!std::isfinite(layer.input_scale) || layer.input_scale <= 0.0f ||
+					!std::isfinite(layer.output_scale) || layer.output_scale <= 0.0f ||
+					!std::isfinite(layer.weight_scale) || layer.weight_scale <= 0.0f)
+				{
+					error = "layer " + std::to_string(i) + " has a non-positive or non-finite scale";
+					return false;
+				}
+				if (i == 0)
+				{
+					if (layer.input_size != plan.input_size || layer.input_scale != plan.input_scale)
+					{
+						error = "the first layer does not match the plan input";
+						return false;
+					}
+				}
+				else
+				{
+					const execution_plan_layer &previous = plan.layers[i - 1];
+					if (layer.input_size != previous.output_size || layer.input_scale != previous.output_scale)
+					{
+						error = "layer " + std::to_string(i) + " does not chain from the previous layer";
+						return false;
+					}
+				}
+				if (layer.biases.size() != layer.output_size || layer.multipliers.size() != layer.output_size ||
+					layer.pre_shifts.size() != layer.output_size || layer.post_shifts.size() != layer.output_size)
+				{
+					error = "layer " + std::to_string(i) + " has mismatched per-neuron arrays";
+					return false;
+				}
+
+				add_u32(layer.input_size);
+				add_u32(layer.output_size);
+				out.push_back(layer.weight_type);
+				out.push_back(layer.activation);
+				out.push_back(0);
+				out.push_back(0);
+				add_f32(layer.input_scale);
+				add_f32(layer.output_scale);
+				add_f32(layer.weight_scale);
+				add_u32(static_cast<uint32_t>(layer.weight_zero_point));
+				add_u32(layer.weight_crc32);
+				add_u32(layer.bias_crc32);
+
+				if (bits == 16)
+				{
+					for (const int64_t bias : layer.biases)
+					{
+						put_u64(field, static_cast<uint64_t>(bias));
+						out.insert(out.end(), field, field + 8);
+					}
+					for (const uint64_t multiplier : layer.multipliers)
+					{
+						if (multiplier > 0x7FFFFFFFFFFFFFFFULL)
+						{
+							error = "layer " + std::to_string(i) + " has an out of range multiplier";
+							return false;
+						}
+						put_u64(field, multiplier);
+						out.insert(out.end(), field, field + 8);
+					}
+				}
+				else
+				{
+					for (const int64_t bias : layer.biases)
+					{
+						if (bias < -2147483648LL || bias > 2147483647LL)
+						{
+							error = "layer " + std::to_string(i) + " has an out of range bias";
+							return false;
+						}
+						put_u32(field, static_cast<uint32_t>(static_cast<int32_t>(bias)));
+						out.insert(out.end(), field, field + 4);
+					}
+					for (const uint64_t multiplier : layer.multipliers)
+					{
+						if (multiplier > 65535)
+						{
+							error = "layer " + std::to_string(i) + " has an out of range multiplier";
+							return false;
+						}
+						put_u16(field, static_cast<uint16_t>(multiplier));
+						out.insert(out.end(), field, field + 2);
+					}
+				}
+				const uint8_t shift_limit = bits == 16 ? 60 : 30;
+				for (const uint8_t shift : layer.pre_shifts)
+				{
+					if (shift > shift_limit)
+					{
+						error = "layer " + std::to_string(i) + " has an out of range pre shift";
+						return false;
+					}
+					out.push_back(shift);
+				}
+				for (const uint8_t shift : layer.post_shifts)
+				{
+					if (shift > shift_limit)
+					{
+						error = "layer " + std::to_string(i) + " has an out of range post shift";
+						return false;
+					}
+					out.push_back(shift);
+				}
+			}
+			return true;
+		}
+
+		inline bool decode_execution_plan(const uint8_t *payload, size_t length, execution_plan &out)
+		{
+			out = execution_plan{};
+			size_t cursor = 0;
+			auto read_u32 = [&](uint32_t &value) -> bool
+			{
+				if (length - cursor < 4)
+				{
+					return false;
+				}
+				value = get_u32(payload + cursor);
+				cursor += 4;
+				return true;
+			};
+			auto read_f32 = [&](float &value) -> bool
+			{
+				if (length - cursor < 4)
+				{
+					return false;
+				}
+				value = get_f32(payload + cursor);
+				cursor += 4;
+				return true;
+			};
+
+			uint32_t version = 0;
+			uint32_t layer_count = 0;
+			uint32_t reserved = 0;
+			if (!read_u32(version) || version != 1 || !read_u32(out.input_size) || !read_f32(out.input_scale) ||
+				!read_u32(layer_count) || !read_u32(reserved) || reserved != 0)
+			{
+				return false;
+			}
+			if (out.input_size == 0 || layer_count == 0 || layer_count > 65535 ||
+				!std::isfinite(out.input_scale) || out.input_scale <= 0.0f ||
+				static_cast<uint64_t>(layer_count) * 36u > static_cast<uint64_t>(length - cursor))
+			{
+				return false;
+			}
+			out.layers.resize(layer_count);
+			for (uint32_t i = 0; i < layer_count; i++)
+			{
+				execution_plan_layer &layer = out.layers[i];
+				if (length - cursor < 36)
+				{
+					return false;
+				}
+				layer.input_size = get_u32(payload + cursor);
+				layer.output_size = get_u32(payload + cursor + 4);
+				layer.weight_type = payload[cursor + 8];
+				layer.activation = payload[cursor + 9];
+				if (payload[cursor + 10] != 0 || payload[cursor + 11] != 0)
+				{
+					return false;
+				}
+				layer.input_scale = get_f32(payload + cursor + 12);
+				layer.output_scale = get_f32(payload + cursor + 16);
+				layer.weight_scale = get_f32(payload + cursor + 20);
+				layer.weight_zero_point = static_cast<int32_t>(get_u32(payload + cursor + 24));
+				layer.weight_crc32 = get_u32(payload + cursor + 28);
+				layer.bias_crc32 = get_u32(payload + cursor + 32);
+				cursor += 36;
+
+				int bits = 0;
+				if (layer.input_size == 0 || layer.output_size == 0 ||
+					!execution_plan_weight_bits(static_cast<dtype>(layer.weight_type), bits) ||
+					layer.activation > static_cast<uint8_t>(helper::activation_type::softmax) ||
+					!std::isfinite(layer.input_scale) || layer.input_scale <= 0.0f ||
+					!std::isfinite(layer.output_scale) || layer.output_scale <= 0.0f ||
+					!std::isfinite(layer.weight_scale) || layer.weight_scale <= 0.0f)
+				{
+					return false;
+				}
+				if (i == 0)
+				{
+					if (layer.input_size != out.input_size || layer.input_scale != out.input_scale)
+					{
+						return false;
+					}
+				}
+				else if (layer.input_size != out.layers[i - 1].output_size || layer.input_scale != out.layers[i - 1].output_scale)
+				{
+					return false;
+				}
+				const uint64_t count = layer.output_size;
+				const uint64_t bias_bytes = bits == 16 ? 8 : 4;
+				const uint64_t multiplier_bytes = bits == 16 ? 8 : 2;
+				if (count > (length - cursor) / (bias_bytes + multiplier_bytes + 2))
+				{
+					return false;
+				}
+				layer.biases.resize(static_cast<size_t>(count));
+				layer.multipliers.resize(static_cast<size_t>(count));
+				layer.pre_shifts.resize(static_cast<size_t>(count));
+				layer.post_shifts.resize(static_cast<size_t>(count));
+				if (bits == 16)
+				{
+					for (uint64_t j = 0; j < count; j++)
+					{
+						layer.biases[static_cast<size_t>(j)] = static_cast<int64_t>(get_u64(payload + cursor));
+						cursor += 8;
+					}
+					for (uint64_t j = 0; j < count; j++)
+					{
+						layer.multipliers[static_cast<size_t>(j)] = get_u64(payload + cursor);
+						cursor += 8;
+					}
+				}
+				else
+				{
+					for (uint64_t j = 0; j < count; j++)
+					{
+						layer.biases[static_cast<size_t>(j)] = static_cast<int32_t>(get_u32(payload + cursor));
+						cursor += 4;
+					}
+					for (uint64_t j = 0; j < count; j++)
+					{
+						layer.multipliers[static_cast<size_t>(j)] = get_u16(payload + cursor);
+						cursor += 2;
+					}
+				}
+				const uint8_t shift_limit = bits == 16 ? 60 : 30;
+				for (uint64_t j = 0; j < count; j++)
+				{
+					layer.pre_shifts[static_cast<size_t>(j)] = payload[cursor++];
+					if (layer.pre_shifts[static_cast<size_t>(j)] > shift_limit)
+					{
+						return false;
+					}
+				}
+				for (uint64_t j = 0; j < count; j++)
+				{
+					layer.post_shifts[static_cast<size_t>(j)] = payload[cursor++];
+					if (layer.post_shifts[static_cast<size_t>(j)] > shift_limit)
+					{
+						return false;
+					}
+				}
+			}
+			return cursor == length;
+		}
+
 		// ---------- Reed-Solomon over GF(256) ----------
 		// Field built from x^8 + x^4 + x^3 + x^2 + 1 (0x11D) with generator 2.
 
@@ -1567,6 +1984,26 @@ namespace neutron
 			{
 				rs_fill_mul_table(tables[j], gf256::power(j));
 			}
+		}
+
+		// True when one 255 byte codeword has all-zero syndromes. `syndrome_tables` come from
+		// rs_syndrome_tables.
+		inline bool rs_check(const uint8_t *codeword, const rs_mul_table *syndrome_tables, uint8_t p)
+		{
+			for (uint8_t j = 0; j < p; j++)
+			{
+				const rs_mul_table &table = syndrome_tables[j];
+				uint8_t value = 0;
+				for (size_t i = 0; i < 255; i++)
+				{
+					value = table.row[value] ^ codeword[i];
+				}
+				if (value != 0)
+				{
+					return false;
+				}
+			}
+			return true;
 		}
 
 		// Corrects up to p/2 byte errors in one 255 byte codeword (k data + p parity) in place.
@@ -1829,7 +2266,7 @@ namespace neutron
 
 		// Corrects a protected region in place against its parity section.
 		// Returns the amount of corrected bytes, or -1 when the region cannot be corrected.
-		inline int ecc_correct(uint8_t *data, uint64_t data_size, const uint8_t *parity, uint8_t strength)
+		inline int ecc_correct(uint8_t *data, uint64_t data_size, uint8_t *parity, uint8_t strength)
 		{
 			if (strength == 0)
 			{
@@ -1880,9 +2317,58 @@ namespace neutron
 						data[index] = codeword[j];
 					}
 				}
+				for (uint64_t p = 0; p < strength; p++)
+				{
+					parity[c * strength + p] = codeword[k + p];
+				}
 			}
 
 			return corrected;
+		}
+
+		// Checks a protected region against its parity section without modifying either.
+		// Returns true only when every codeword has no syndromes.
+		inline bool ecc_check(const uint8_t *data, uint64_t data_size, const uint8_t *parity, uint8_t strength)
+		{
+			if (strength == 0)
+			{
+				return true;
+			}
+			if (strength < 2 || strength > 254 || (strength & 1) != 0)
+			{
+				return false;
+			}
+
+			const uint64_t k = 255 - strength;
+			const uint64_t codewords = (data_size + k - 1) / k;
+
+			// The syndrome tables only depend on the strength, so every codeword shares them
+			std::vector<rs_mul_table> syndrome_tables;
+			rs_syndrome_tables(strength, syndrome_tables);
+
+			std::vector<uint8_t> codeword(255, 0);
+			for (uint64_t c = 0; c < codewords; c++)
+			{
+				std::fill(codeword.begin(), codeword.end(), 0);
+				for (uint64_t j = 0; j < k; j++)
+				{
+					const uint64_t index = c + j * codewords;
+					if (index < data_size)
+					{
+						codeword[j] = data[index];
+					}
+				}
+				for (uint64_t p = 0; p < strength; p++)
+				{
+					codeword[k + p] = parity[c * strength + p];
+				}
+				if (!rs_check(codeword.data(), syndrome_tables.data(), strength))
+				{
+					return false;
+				}
+			}
+
+			return true;
 		}
 		// ---------- describing a model (tier one metadata) ----------
 
@@ -2123,7 +2609,7 @@ namespace neutron
 		// ---------- network metadata ----------
 
 		// Builds the metadata blob of a network: the architecture records, then any tier one info
-		inline std::vector<uint8_t> build_metadata(uint32_t input_size, const std::vector<layer_info> &layers, const model_info &info)
+		inline std::vector<uint8_t> build_metadata(uint32_t input_size, const std::vector<layer_info> &layers, const model_info &info, const execution_plan *plan = nullptr)
 		{
 			std::vector<uint8_t> meta;
 
@@ -2217,6 +2703,15 @@ namespace neutron
 				put_u32(dataset + 0, info.dataset_crc32);
 				put_u64(dataset + 4, info.dataset_bytes);
 				metadata_add(meta, tag_dataset, dataset, 12);
+			}
+			if (plan != nullptr)
+			{
+				std::vector<uint8_t> payload;
+				std::string error;
+				if (encode_execution_plan(*plan, payload, error))
+				{
+					metadata_add(meta, tag_execution_plan, payload.data(), static_cast<uint32_t>(payload.size()));
+				}
 			}
 
 			return meta;
@@ -2417,6 +2912,24 @@ namespace neutron
 				return crc32(data + entry.offset, static_cast<size_t>(entry.size)) == entry.crc32;
 			}
 
+			// Checks the ECC parity section, if any, against the protected region.
+			bool verify_ecc() const
+			{
+				if (data == nullptr)
+				{
+					return false;
+				}
+				if (head.ecc_scheme == ecc_none)
+				{
+					return true;
+				}
+				if (head.ecc_scheme != ecc_reed_solomon)
+				{
+					return false;
+				}
+				return ecc_check(data, head.ecc_offset, data + head.ecc_offset, head.ecc_strength);
+			}
+
 			bool verify() const
 			{
 				if (!verify_directory())
@@ -2431,7 +2944,7 @@ namespace neutron
 						return false;
 					}
 				}
-				return true;
+				return verify_ecc();
 			}
 
 			// Verifies the tensor's checksum, then dequantises it into floats
@@ -2457,7 +2970,213 @@ namespace neutron
 				return repair_bytes(out, corrected);
 			}
 		};
+
+		// Reads the optional execution plan from an image's metadata. Returns false when the tag is
+		// absent or malformed; callers fall back to the float path in that case.
+		inline bool read_execution_plan(const image &view, execution_plan &out)
+		{
+			if (view.data == nullptr || view.head.meta_size == 0)
+			{
+				return false;
+			}
+			std::vector<metadata_record> records;
+			if (!metadata_parse(view.metadata(), view.head.meta_size, records))
+			{
+				return false;
+			}
+			metadata_record record;
+			if (!metadata_find(records, tag_execution_plan, record))
+			{
+				return false;
+			}
+			return decode_execution_plan(record.payload, record.length, out);
+		}
+
+		// Rebuilds an image from already encoded tensor blocks: only metadata and layout change,
+		// every stored tensor payload is copied byte for byte.
+		inline bool build_raw_image(const image &source, const std::vector<uint8_t> &metadata, const save_options &options, std::vector<uint8_t> &out_image)
+		{
+			if (source.data == nullptr)
+			{
+				return false;
+			}
+			const uint64_t alignment = options.alignment == 0 ? 1 : options.alignment;
+			if ((alignment & (alignment - 1)) != 0)
+			{
+				NEUTRON_CERR << "build_raw_image: alignment must be a power of two\n";
+				return false;
+			}
+			if (options.ecc_strength != 0 && (options.ecc_strength < 2 || options.ecc_strength > 254 || (options.ecc_strength & 1) != 0))
+			{
+				NEUTRON_CERR << "build_raw_image: ecc strength must be an even number between 2 and 254\n";
+				return false;
+			}
+
+			std::vector<tensor_entry> original(source.head.map_count);
+			std::vector<tensor_entry> entries(source.head.map_count);
+			for (uint32_t i = 0; i < source.head.map_count; i++)
+			{
+				if (!source.entry_at(i, original[i]))
+				{
+					return false;
+				}
+				entries[i] = original[i];
+				entries[i].size = align_up(dtype_packed_bytes(static_cast<dtype>(entries[i].type), entries[i].elements), alignment);
+			}
+
+			const uint64_t map_offset = header_bytes;
+			const uint64_t map_size = static_cast<uint64_t>(tensor_entry_bytes) * entries.size();
+			const uint64_t meta_offset = metadata.empty() ? 0 : map_offset + map_size;
+			const uint64_t meta_size = metadata.size();
+			uint64_t cursor = align_up(map_offset + map_size + meta_size, alignment);
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				entries[i].offset = align_up(cursor, alignment);
+				cursor = entries[i].offset + entries[i].size;
+			}
+
+			const uint64_t data_end = cursor;
+			const uint64_t ecc_offset = options.ecc_strength > 0 ? data_end : 0;
+			uint64_t parity_size = 0;
+			if (options.ecc_strength > 0)
+			{
+				const uint64_t k = 255 - options.ecc_strength;
+				parity_size = ((data_end + k - 1) / k) * options.ecc_strength;
+			}
+			const uint64_t file_size = data_end + parity_size;
+			if (file_size > static_cast<uint64_t>(SIZE_MAX) || entries.size() > UINT32_MAX)
+			{
+				NEUTRON_CERR << "build_raw_image: model is too large for this platform\n";
+				return false;
+			}
+			out_image.assign(static_cast<size_t>(file_size), 0);
+
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				const uint64_t packed = dtype_packed_bytes(static_cast<dtype>(original[i].type), original[i].elements);
+				if (packed > entries[i].size)
+				{
+					return false;
+				}
+				std::memcpy(out_image.data() + entries[i].offset, source.data + original[i].offset, static_cast<size_t>(packed));
+				entries[i].scale = original[i].scale;
+				entries[i].zero_point = original[i].zero_point;
+				entries[i].crc32 = options.checksums ? crc32(out_image.data() + entries[i].offset, static_cast<size_t>(entries[i].size)) : 0;
+			}
+
+			for (size_t i = 0; i < entries.size(); i++)
+			{
+				entries[i].serialize(out_image.data() + map_offset + i * tensor_entry_bytes);
+			}
+			if (!metadata.empty())
+			{
+				std::memcpy(out_image.data() + meta_offset, metadata.data(), metadata.size());
+			}
+
+			header head;
+			head.checksum_algo = options.checksums ? checksum_crc32 : checksum_none;
+			head.ecc_scheme = options.ecc_strength > 0 ? ecc_reed_solomon : ecc_none;
+			head.ecc_strength = options.ecc_strength;
+			head.file_size = file_size;
+			head.map_offset = map_offset;
+			head.map_count = static_cast<uint32_t>(entries.size());
+			head.meta_offset = meta_offset;
+			head.meta_size = static_cast<uint32_t>(meta_size);
+			head.ecc_offset = ecc_offset;
+			if (options.checksums)
+			{
+				const uint64_t directory_end = meta_size > 0 ? meta_offset + meta_size : map_offset + map_size;
+				head.map_crc32 = crc32(out_image.data() + map_offset, static_cast<size_t>(directory_end - map_offset));
+			}
+			uint8_t header_data[header_bytes];
+			head.header_crc32 = 0;
+			head.serialize(header_data);
+			if (options.checksums)
+			{
+				head.header_crc32 = header_checksum(header_data, header_bytes);
+				head.serialize(header_data);
+			}
+			std::memcpy(out_image.data(), header_data, header_bytes);
+			if (options.ecc_strength > 0)
+			{
+				std::vector<uint8_t> parity;
+				if (!ecc_parity(out_image.data(), ecc_offset, options.ecc_strength, parity) || parity.size() != static_cast<size_t>(parity_size))
+				{
+					NEUTRON_CERR << "build_raw_image: failed to compute the error correction parity\n";
+					return false;
+				}
+				std::memcpy(out_image.data() + ecc_offset, parity.data(), parity.size());
+			}
+			return true;
+		}
+
+		// Rebuilds an image with `plan` as tag 13 and every other metadata record preserved. The
+		// stored tensor bytes are copied verbatim, so adding a plan never re-quantises weights.
+		inline bool build_image_with_plan(const image &source, const execution_plan &plan, std::vector<uint8_t> &out_image, std::string &error)
+		{
+			error.clear();
+			if (source.data == nullptr || !source.verify())
+			{
+				error = "the source image is not valid";
+				return false;
+			}
+			std::vector<metadata_record> records;
+			if (source.head.meta_size > 0 && !metadata_parse(source.metadata(), source.head.meta_size, records))
+			{
+				error = "the source metadata could not be parsed";
+				return false;
+			}
+			std::vector<uint8_t> metadata;
+			for (const metadata_record &record : records)
+			{
+				if (record.tag != tag_execution_plan)
+				{
+					metadata_add(metadata, record.tag, record.payload, record.length);
+				}
+			}
+			std::vector<uint8_t> payload;
+			if (!encode_execution_plan(plan, payload, error))
+			{
+				return false;
+			}
+			metadata_add(metadata, tag_execution_plan, payload.data(), static_cast<uint32_t>(payload.size()));
+
+			save_options options;
+			options.checksums = source.head.checksum_algo == checksum_crc32;
+			options.ecc_strength = source.head.ecc_strength;
+			options.alignment = static_cast<uint16_t>(default_alignment);
+			if (!build_raw_image(source, metadata, options, out_image))
+			{
+				error = "the planned image could not be built";
+				return false;
+			}
+			return true;
+		}
+
 #ifndef NEUTRON_NO_IO
+		// Writes the planned image to a file.
+		inline bool write_image_with_plan(const char *location, const image &source, const execution_plan &plan, std::string &error)
+		{
+			std::vector<uint8_t> bytes;
+			if (!build_image_with_plan(source, plan, bytes, error))
+			{
+				return false;
+			}
+			std::ofstream file(location, std::ios::binary | std::ios::trunc);
+			if (!file.is_open())
+			{
+				error = "could not open the output file";
+				return false;
+			}
+			file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+			if (!file)
+			{
+				error = "could not write the output file";
+				return false;
+			}
+			return true;
+		}
+
 		// Reads the tier one metadata of a v3 file. Returns false when the file is not a readable v3 image.
 		inline bool read_model_info(const char *location, model_info &out)
 		{
@@ -2574,6 +3293,13 @@ namespace neutron
 #endif
 	}
 
+	class network;
+
+	// Builds the fixed-point execution plan for an image from the stored tensor parameters and a
+	// few float calibration samples. Defined after network so it can run the reference forward pass.
+	inline bool make_execution_plan(const binary::image &view, const network &net, const std::vector<std::vector<float>> &samples,
+									binary::execution_plan &plan, std::string &error);
+
 	class network
 	{
 		public:
@@ -2662,6 +3388,44 @@ namespace neutron
 				}
 				return true;
 			}
+			// Saves the network and an automatically calibrated execution plan (tag 13) when the
+			// stored weights are integer. Tensor bytes are encoded once and then copied verbatim
+			// while the plan metadata is added, so adding the plan never re-quantises the model.
+			bool save_bytes_with_plan(std::vector<uint8_t> &out, const neutron::binary::save_options &options,
+									  const std::vector<std::vector<float>> &samples, std::string *error_out = nullptr) const
+			{
+				std::vector<uint8_t> base;
+				if (!save_bytes(base, options))
+				{
+					if (error_out != nullptr) *error_out = "the base image could not be built";
+					return false;
+				}
+				neutron::binary::image view;
+				if (!view.parse(base.data(), base.size()))
+				{
+					if (error_out != nullptr) *error_out = "the base image could not be parsed";
+					return false;
+				}
+				network decoded = from_image(view);
+				if (decoded.layers.empty())
+				{
+					if (error_out != nullptr) *error_out = "the base image could not be decoded";
+					return false;
+				}
+				neutron::binary::execution_plan plan;
+				std::string error;
+				if (!make_execution_plan(view, decoded, samples, plan, error))
+				{
+					if (error_out != nullptr) *error_out = error;
+					return false;
+				}
+				if (!neutron::binary::build_image_with_plan(view, plan, out, error))
+				{
+					if (error_out != nullptr) *error_out = error;
+					return false;
+				}
+				return true;
+			}
 #ifndef NEUTRON_NO_IO
 			// Saves the network to a v3 .neu file. Will overwrite without confirmation.
 			void save_network(const char *location)
@@ -2682,6 +3446,33 @@ namespace neutron
 				{
 					NEUTRON_CERR << "save_network: failed to write \"" << location << "\"\n";
 				}
+			}
+			// Saves the network with an automatically calibrated execution plan (tag 13). Returns
+			// false and reports the reason through `error_out` when the plan cannot be built.
+			bool save_network_with_plan(const char *location, const neutron::binary::save_options &options,
+										const std::vector<std::vector<float>> &samples, std::string *error_out = nullptr) const
+			{
+				std::vector<uint8_t> bytes;
+				std::string error;
+				if (!save_bytes_with_plan(bytes, options, samples, &error))
+				{
+					if (error_out != nullptr) *error_out = error;
+					NEUTRON_CERR << "save_network_with_plan: " << error << "\n";
+					return false;
+				}
+				std::ofstream file(location, std::ios::binary | std::ios::trunc);
+				if (!file.is_open())
+				{
+					if (error_out != nullptr) *error_out = "could not open the output file";
+					return false;
+				}
+				file.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+				if (!file)
+				{
+					if (error_out != nullptr) *error_out = "could not write the output file";
+					return false;
+				}
+				return true;
 			}
 #endif
 
@@ -3341,6 +4132,244 @@ namespace neutron
 			}
 	};
 
+	// Builds the execution plan for the stored integer weights in `view`. Activation scales are
+	// calibrated from the float reference network; weight scales and zero points come straight
+	// from the tensor map, so the plan describes the bytes that are already in the file.
+	inline bool make_execution_plan(const binary::image &view, const network &net, const std::vector<std::vector<float>> &samples,
+									binary::execution_plan &plan, std::string &error)
+	{
+		error.clear();
+		plan = binary::execution_plan{};
+		if (view.data == nullptr || net.layers.empty() || samples.empty())
+		{
+			error = "the image, network or calibration samples are empty";
+			return false;
+		}
+		uint32_t input_size = 0;
+		std::vector<binary::layer_info> layers_info;
+		if (!binary::read_architecture(view.metadata(), view.head.meta_size, input_size, layers_info) ||
+			layers_info.size() != net.layers.size() || input_size != net.layers.front().input_size)
+		{
+			error = "the architecture metadata does not match the network";
+			return false;
+		}
+		for (size_t i = 0; i < net.layers.size(); i++)
+		{
+			if (layers_info[i].input_size != net.layers[i].input_size || layers_info[i].output_size != net.layers[i].output_size)
+			{
+				error = "the architecture metadata does not match the network";
+				return false;
+			}
+			if (net.layers[i].activation == helper::activation_type::softmax && i + 1 != net.layers.size())
+			{
+				error = "only the output layer may use softmax";
+				return false;
+			}
+		}
+		for (const std::vector<float> &sample : samples)
+		{
+			if (sample.size() != input_size)
+			{
+				error = "a calibration sample does not match the network's input size";
+				return false;
+			}
+			for (const float value : sample)
+			{
+				if (!std::isfinite(value))
+				{
+					error = "a calibration sample has a value that is not finite";
+					return false;
+				}
+			}
+		}
+
+		const bool softmax_output = net.layers.back().activation == helper::activation_type::softmax;
+		float input_peak = 0.0f;
+		for (const std::vector<float> &sample : samples)
+		{
+			for (const float value : sample)
+			{
+				const float magnitude = value < 0.0f ? -value : value;
+				if (magnitude > input_peak)
+				{
+					input_peak = magnitude;
+				}
+			}
+		}
+		std::vector<std::vector<float>> activation_peaks(net.layers.size());
+		for (size_t i = 0; i < net.layers.size(); i++)
+		{
+			activation_peaks[i].assign(net.layers[i].output_size, 0.0f);
+		}
+		for (const std::vector<float> &sample : samples)
+		{
+			const network::output result = net.forward_pass(sample);
+			if (result.activations.empty())
+			{
+				error = "the network refused a calibration sample";
+				return false;
+			}
+			size_t offset = 0;
+			for (size_t i = 0; i < net.layers.size(); i++)
+			{
+				const bool logits = softmax_output && i + 1 == net.layers.size();
+				const std::vector<float> &values = logits ? result.pre_activations : result.activations;
+				for (size_t j = 0; j < net.layers[i].output_size; j++)
+				{
+					float value = values[offset + j];
+					if (value < 0.0f) value = -value;
+					if (value > activation_peaks[i][j]) activation_peaks[i][j] = value;
+				}
+				offset += net.layers[i].output_size;
+			}
+		}
+
+		plan.input_size = input_size;
+		plan.input_scale = input_peak > 0.0f ? input_peak / 127.0f : 1.0f / 127.0f;
+		plan.layers.resize(net.layers.size());
+		for (size_t i = 0; i < net.layers.size(); i++)
+		{
+			const network::layer &source = net.layers[i];
+			binary::tensor_entry weights_entry;
+			binary::tensor_entry biases_entry;
+			if (!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(binary::role::weights), weights_entry) ||
+				!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(binary::role::biases), biases_entry) ||
+				!view.verify_tensor(weights_entry) || !view.verify_tensor(biases_entry))
+			{
+				error = "layer " + std::to_string(i) + " is missing readable weights or biases";
+				return false;
+			}
+			const binary::dtype weight_type = static_cast<binary::dtype>(weights_entry.type);
+			int bits = 0;
+			if (!binary::execution_plan_weight_bits(weight_type, bits))
+			{
+				error = "layer " + std::to_string(i) + " weights must be int4, uint4, int8, uint8 or int16 for an execution plan";
+				return false;
+			}
+			if (weights_entry.elements != static_cast<uint64_t>(source.input_size) * source.output_size ||
+				biases_entry.elements != source.output_size)
+			{
+				error = "layer " + std::to_string(i) + " tensors do not match the layer dimensions";
+				return false;
+			}
+			if (!std::isfinite(weights_entry.scale) || weights_entry.scale <= 0.0f)
+			{
+				error = "layer " + std::to_string(i) + " has an invalid weight scale";
+				return false;
+			}
+			if (i == 0)
+			{
+				const float activation_step = bits == 16 ? 32767.0f : 127.0f;
+				plan.input_scale = input_peak > 0.0f ? input_peak / activation_step : 1.0f / activation_step;
+			}
+
+			binary::execution_plan_layer &target = plan.layers[i];
+			target.input_size = source.input_size;
+			target.output_size = source.output_size;
+			target.weight_type = weights_entry.type;
+			target.activation = static_cast<uint8_t>(layers_info[i].activation);
+			target.input_scale = i == 0 ? plan.input_scale : plan.layers[i - 1].output_scale;
+			float output_peak = 0.0f;
+			for (const float value : activation_peaks[i])
+			{
+				if (value > output_peak) output_peak = value;
+			}
+			const int activation_max = bits == 16 ? 32767 : 127;
+			target.output_scale = output_peak > 0.0f ? output_peak / static_cast<float>(activation_max) : target.input_scale;
+			target.weight_scale = weights_entry.scale;
+			target.weight_zero_point = weights_entry.zero_point;
+			target.weight_crc32 = binary::crc32(view.data + weights_entry.offset,
+											   static_cast<size_t>(binary::dtype_packed_bytes(weight_type, weights_entry.elements)));
+			target.bias_crc32 = binary::crc32(view.data + biases_entry.offset,
+											  static_cast<size_t>(binary::dtype_packed_bytes(static_cast<binary::dtype>(biases_entry.type), biases_entry.elements)));
+
+			int64_t max_centered = 0;
+			const uint8_t *packed = view.data + weights_entry.offset;
+			for (size_t j = 0; j < source.output_size; j++)
+			{
+				for (size_t k = 0; k < source.input_size; k++)
+				{
+					const size_t index = j * source.input_size + k;
+					int32_t code = 0;
+					switch (weight_type)
+					{
+					case binary::dtype::int8: code = static_cast<int8_t>(packed[index]); break;
+					case binary::dtype::uint8: code = packed[index]; break;
+					case binary::dtype::int16: code = static_cast<int16_t>(binary::get_u16(packed + index * 2)); break;
+					case binary::dtype::int4:
+					{
+						const uint8_t byte = packed[index / 2];
+						code = (index & 1) == 0 ? (static_cast<int8_t>(byte << 4) >> 4) : (static_cast<int8_t>(byte) >> 4);
+						break;
+					}
+					case binary::dtype::uint4:
+					{
+						const uint8_t byte = packed[index / 2];
+						code = (index & 1) == 0 ? (byte & 0x0F) : (byte >> 4);
+						break;
+					}
+					default: break;
+					}
+					const int64_t centered = static_cast<int64_t>(code) - static_cast<int64_t>(weights_entry.zero_point);
+					const int64_t magnitude = centered < 0 ? -centered : centered;
+					if (magnitude > max_centered) max_centered = magnitude;
+				}
+			}
+			if (bits != 16 && max_centered > 2147483647LL)
+			{
+				error = "layer " + std::to_string(i) + " needs an accumulator wider than 32 bits";
+				return false;
+			}
+			std::vector<float> stored_biases;
+			if (!view.tensor_to_floats(biases_entry, stored_biases))
+			{
+				error = "layer " + std::to_string(i) + " biases could not be decoded";
+				return false;
+			}
+			const double bias_step = static_cast<double>(target.weight_scale) * static_cast<double>(target.input_scale);
+			const double bias_limit = bits == 16 ? 1099511627776.0 : 1073741823.0;
+			target.biases.resize(source.output_size);
+			target.multipliers.resize(source.output_size);
+			target.pre_shifts.resize(source.output_size);
+			target.post_shifts.resize(source.output_size);
+			for (size_t j = 0; j < source.output_size; j++)
+			{
+				if (!std::isfinite(stored_biases[j]))
+				{
+					error = "layer " + std::to_string(i) + " has a bias that is not finite";
+					return false;
+				}
+				double bias_value = bias_step > 0.0 ? static_cast<double>(stored_biases[j]) / bias_step : 0.0;
+				if (bias_value > bias_limit) bias_value = bias_limit;
+				if (bias_value < -bias_limit) bias_value = -bias_limit;
+				const int64_t bias_code = static_cast<int64_t>(bias_value >= 0.0 ? bias_value + 0.5 : bias_value - 0.5);
+				target.biases[j] = bias_code;
+				const double bias_peak = bias_code < 0 ? -static_cast<double>(bias_code) : static_cast<double>(bias_code);
+				const double bound = static_cast<double>(source.input_size) * static_cast<double>(max_centered) *
+										 static_cast<double>(activation_max) + bias_peak;
+				if (!std::isfinite(bound) || bound > (bits == 16 ? 4.0e18 : 2147483647.0))
+				{
+					error = "layer " + std::to_string(i) + " needs an accumulator wider than the fixed-point path";
+					return false;
+				}
+				const double ratio = static_cast<double>(target.weight_scale) * static_cast<double>(target.input_scale) /
+									 static_cast<double>(target.output_scale);
+				if (!std::isfinite(ratio) || ratio <= 0.0)
+				{
+					error = "layer " + std::to_string(i) + " has an invalid requantisation ratio";
+					return false;
+				}
+				binary::plan_detail::choose_requant(bits, ratio, bound, target.pre_shifts[j], target.post_shifts[j], target.multipliers[j]);
+			}
+		}
+		std::vector<uint8_t> check;
+		if (!binary::encode_execution_plan(plan, check, error))
+		{
+			return false;
+		}
+		return true;
+	}
+
 	/*
 		A fixed-point copy of a network that runs on integer arithmetic only: integer weights and
 		activations, a wide integer accumulator, and one fixed-point requantisation per layer. This
@@ -3863,6 +4892,376 @@ namespace neutron
 	using int4_model = quantised_model<4>;
 	using int8_model = quantised_model<8>;
 	using int16_model = quantised_model<16>;
+
+	/*
+		Integer inference directly from a .neu file's stored tensor bytes plus the optional execution
+		plan (metadata tag 13). Unlike quantised_model, which re-quantises a float network into its
+		own symmetric per-row layout, this model copies the stored affine weight codes verbatim and
+		uses the plan's activation scales, integer biases and requantisation parameters. The forward
+		pass is integer only; loading a file without a valid plan returns false and callers should
+		fall back to network/read_network or quantised_model.
+	*/
+	template <int WeightBits>
+	class native_model
+	{
+		static_assert(WeightBits == 4 || WeightBits == 8 || WeightBits == 16, "native_model takes 4, 8 or 16 weight bits");
+
+		public:
+			using code_type = std::conditional_t<WeightBits == 16, int16_t, int8_t>;
+			using accumulator_type = std::conditional_t<WeightBits == 16, int64_t, int32_t>;
+			using bias_type = accumulator_type;
+			using multiplier_type = std::conditional_t<WeightBits == 16, int64_t, uint16_t>;
+			static constexpr int activation_max = WeightBits == 16 ? 32767 : 127;
+
+			struct layer
+			{
+				uint32_t input_size = 0;
+				uint32_t output_size = 0;
+				helper::activation_type activation = helper::activation_type::relu;
+				binary::dtype weight_type = binary::dtype::int8;
+				std::vector<uint8_t> weights; // stored packed codes, exactly as in the file
+				std::vector<bias_type> biases;
+				std::vector<multiplier_type> multipliers;
+				std::vector<uint8_t> pre_shifts;
+				std::vector<uint8_t> post_shifts;
+				float input_scale = 0.0f;
+				float output_scale = 0.0f;
+				float weight_scale = 1.0f;
+				int32_t weight_zero_point = 0;
+			};
+
+			// Loads and validates an in-memory image. Returns false when the image is corrupt,
+			// has no plan, or its plan does not match the stored tensors and architecture.
+			bool load(const binary::image &view)
+			{
+				layers.clear();
+				widest = 0;
+				first_scale = 0.0f;
+				softmax_output = false;
+				if (!view.verify())
+				{
+					NEUTRON_CERR << "native_model: the image failed its checksum or parity check\n";
+					return false;
+				}
+				uint32_t input_size = 0;
+				std::vector<binary::layer_info> description;
+				if (!binary::read_architecture(view.metadata(), view.head.meta_size, input_size, description) || description.empty())
+				{
+					NEUTRON_CERR << "native_model: the image has no readable architecture metadata\n";
+					return false;
+				}
+				binary::execution_plan plan;
+				if (!binary::read_execution_plan(view, plan))
+				{
+					NEUTRON_CERR << "native_model: the image has no valid execution plan\n";
+					return false;
+				}
+				if (plan.input_size != input_size || plan.layers.size() != description.size())
+				{
+					NEUTRON_CERR << "native_model: the execution plan does not match the architecture\n";
+					return false;
+				}
+				first_scale = plan.input_scale;
+				layers.resize(description.size());
+				for (size_t i = 0; i < description.size(); i++)
+				{
+					const binary::execution_plan_layer &planned = plan.layers[i];
+					const binary::layer_info &arch = description[i];
+					int bits = 0;
+					if (!binary::execution_plan_weight_bits(static_cast<binary::dtype>(planned.weight_type), bits) || bits != WeightBits ||
+						planned.input_size != arch.input_size || planned.output_size != arch.output_size ||
+						planned.activation != arch.activation || arch.activation > static_cast<uint32_t>(helper::activation_type::softmax))
+					{
+						NEUTRON_CERR << "native_model: layer " << i << " does not match the plan or weight width\n";
+						return false;
+					}
+					if (arch.activation == static_cast<uint32_t>(helper::activation_type::softmax) && i + 1 != description.size())
+					{
+						NEUTRON_CERR << "native_model: only the output layer may use softmax\n";
+						return false;
+					}
+					binary::tensor_entry weights_entry;
+					binary::tensor_entry biases_entry;
+					if (!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(binary::role::weights), weights_entry) ||
+						!view.find(static_cast<uint16_t>(i), static_cast<uint8_t>(binary::role::biases), biases_entry))
+					{
+						NEUTRON_CERR << "native_model: layer " << i << " is missing weights or biases\n";
+						return false;
+					}
+					if (weights_entry.type != planned.weight_type || weights_entry.scale != planned.weight_scale ||
+						weights_entry.zero_point != planned.weight_zero_point ||
+						weights_entry.elements != static_cast<uint64_t>(arch.input_size) * arch.output_size ||
+						biases_entry.elements != arch.output_size ||
+						binary::crc32(view.data + weights_entry.offset,
+										  static_cast<size_t>(binary::dtype_packed_bytes(static_cast<binary::dtype>(weights_entry.type), weights_entry.elements))) != planned.weight_crc32 ||
+						binary::crc32(view.data + biases_entry.offset,
+										  static_cast<size_t>(binary::dtype_packed_bytes(static_cast<binary::dtype>(biases_entry.type), biases_entry.elements))) != planned.bias_crc32)
+					{
+						NEUTRON_CERR << "native_model: the plan for layer " << i << " does not match the stored tensors\n";
+						return false;
+					}
+					if (planned.biases.size() != arch.output_size || planned.multipliers.size() != arch.output_size ||
+						planned.pre_shifts.size() != arch.output_size || planned.post_shifts.size() != arch.output_size)
+					{
+						NEUTRON_CERR << "native_model: the plan for layer " << i << " has mismatched arrays\n";
+						return false;
+					}
+					layer &target = layers[i];
+					target.input_size = arch.input_size;
+					target.output_size = arch.output_size;
+					target.weight_type = static_cast<binary::dtype>(planned.weight_type);
+					target.activation = static_cast<helper::activation_type>(arch.activation);
+					target.input_scale = planned.input_scale;
+					target.output_scale = planned.output_scale;
+					target.weight_scale = planned.weight_scale;
+					target.weight_zero_point = planned.weight_zero_point;
+					if (target.activation == helper::activation_type::softmax)
+					{
+						target.activation = helper::activation_type::linear;
+						softmax_output = true;
+					}
+					const uint64_t packed = binary::dtype_packed_bytes(target.weight_type, weights_entry.elements);
+					target.weights.assign(view.data + weights_entry.offset, view.data + weights_entry.offset + static_cast<size_t>(packed));
+					target.biases.resize(arch.output_size);
+					target.multipliers.resize(arch.output_size);
+					target.pre_shifts = planned.pre_shifts;
+					target.post_shifts = planned.post_shifts;
+					for (size_t j = 0; j < arch.output_size; j++)
+					{
+						const int64_t bias = planned.biases[j];
+						if (WeightBits != 16 && (bias < -2147483648LL || bias > 2147483647LL))
+						{
+							NEUTRON_CERR << "native_model: a bias does not fit the accumulator\n";
+							return false;
+						}
+						if (WeightBits != 16 && planned.multipliers[j] > 65535)
+						{
+							NEUTRON_CERR << "native_model: a multiplier does not fit the requantisation width\n";
+							return false;
+						}
+						if (WeightBits == 16 && planned.multipliers[j] > 0x7FFFFFFFFFFFFFFFULL)
+						{
+							NEUTRON_CERR << "native_model: a multiplier does not fit the requantisation width\n";
+							return false;
+						}
+						target.biases[j] = static_cast<bias_type>(bias);
+						target.multipliers[j] = static_cast<multiplier_type>(planned.multipliers[j]);
+					}
+					if (target.output_size > widest)
+					{
+						widest = target.output_size;
+					}
+				}
+				return true;
+			}
+			bool load(const uint8_t *bytes, size_t length)
+			{
+				binary::image view;
+				if (!view.parse(bytes, length))
+				{
+					NEUTRON_CERR << "native_model: the data is not a readable v3 neutron image\n";
+					return false;
+				}
+				return load(view);
+			}
+#ifndef NEUTRON_NO_IO
+			bool load(const char *location)
+			{
+				binary::image view;
+				if (!view.load(location))
+				{
+					NEUTRON_CERR << "native_model: \"" << location << "\" is not a readable v3 neutron file\n";
+					return false;
+				}
+				return load(view);
+			}
+#endif
+			size_t input_size() const { return layers.empty() ? 0 : layers.front().input_size; }
+			size_t output_size() const { return layers.empty() ? 0 : layers.back().output_size; }
+			size_t layer_count() const { return layers.size(); }
+			const layer &layer_at(size_t index) const { return layers[index]; }
+			size_t scratch_size() const { return 2 * widest; }
+			float input_scale() const { return first_scale; }
+			float output_scale() const { return layers.empty() ? 0.0f : layers.back().output_scale; }
+			bool has_softmax_output() const { return softmax_output; }
+			// RAM the copied weights, integer biases and requantisation parameters take.
+			size_t weight_bytes() const
+			{
+				size_t total = 0;
+				for (const layer &current : layers)
+				{
+					total += current.weights.size() + current.biases.size() * sizeof(bias_type) +
+							 current.multipliers.size() * sizeof(multiplier_type) + current.pre_shifts.size() + current.post_shifts.size();
+				}
+				return total;
+			}
+
+			// Quantises a float input with the plan's input scale, using the activation code range
+			// of this model's weight width.
+			void quantise_input(const float *input, code_type *out) const
+			{
+				const double inverse = first_scale > 0.0f ? 1.0 / static_cast<double>(first_scale) : 1.0;
+				const double limit = static_cast<double>(activation_max);
+				for (size_t i = 0; i < input_size(); i++)
+				{
+					const double scaled = static_cast<double>(input[i]) * inverse;
+					if (scaled >= limit)
+					{
+						out[i] = static_cast<code_type>(activation_max);
+					}
+					else if (scaled <= -limit)
+					{
+						out[i] = static_cast<code_type>(-activation_max);
+					}
+					else
+					{
+						out[i] = static_cast<code_type>(std::lround(scaled));
+					}
+				}
+			}
+
+			float dequantise_output(code_type value) const
+			{
+				return static_cast<float>(value) * output_scale();
+			}
+
+			// Integer inference over the stored affine weights: `output` gets output_size codes,
+			// and `scratch` needs scratch_size() codes. Allocates nothing and touches no floats.
+			bool forward(const code_type *input, code_type *output, code_type *scratch) const
+			{
+				if (layers.empty() || input == nullptr || output == nullptr || scratch == nullptr)
+				{
+					NEUTRON_CERR << "native_model: forward needs a loaded model, an input, an output and scratch\n";
+					return false;
+				}
+				code_type *buffers[2] = {scratch, scratch + widest};
+				const code_type *source = input;
+				code_type *target = buffers[0];
+				for (size_t i = 0; i < layers.size(); i++)
+				{
+					const layer &current = layers[i];
+					const accumulator_type zero_point = static_cast<accumulator_type>(current.weight_zero_point);
+					for (size_t j = 0; j < current.output_size; j++)
+					{
+						accumulator_type accumulator = current.biases[j];
+						if constexpr (WeightBits == 4)
+						{
+							const bool signed_codes = current.weight_type == binary::dtype::int4;
+							const size_t row_offset = j * static_cast<size_t>(current.input_size);
+							for (size_t k = 0; k < current.input_size; k++)
+							{
+								const size_t index = row_offset + k;
+								const uint8_t byte = current.weights[index / 2];
+								int32_t code = 0;
+								if ((index & 1) == 0)
+								{
+									code = signed_codes ? (static_cast<int8_t>(byte << 4) >> 4) : (byte & 0x0F);
+								}
+								else
+								{
+									code = signed_codes ? (static_cast<int8_t>(byte) >> 4) : (byte >> 4);
+								}
+								accumulator += (static_cast<accumulator_type>(code) - zero_point) *
+											   static_cast<accumulator_type>(source[k]);
+							}
+						}
+						else if constexpr (WeightBits == 8)
+						{
+							const uint8_t *row = current.weights.data() + j * static_cast<size_t>(current.input_size);
+							const bool signed_codes = current.weight_type == binary::dtype::int8;
+							for (size_t k = 0; k < current.input_size; k++)
+							{
+								const int32_t code = signed_codes ? static_cast<int8_t>(row[k]) : static_cast<int32_t>(row[k]);
+								accumulator += (static_cast<accumulator_type>(code) - zero_point) *
+											   static_cast<accumulator_type>(source[k]);
+							}
+						}
+						else
+						{
+							const uint8_t *row = current.weights.data() + j * static_cast<size_t>(current.input_size) * 2;
+							for (size_t k = 0; k < current.input_size; k++)
+							{
+								const int32_t code = static_cast<int16_t>(binary::get_u16(row + k * 2));
+								accumulator += (static_cast<accumulator_type>(code) - zero_point) *
+											   static_cast<accumulator_type>(source[k]);
+							}
+						}
+						accumulator_type value = requantise(accumulator, current.pre_shifts[j], current.multipliers[j], current.post_shifts[j]);
+						if (value > activation_max) value = activation_max;
+						if (value < -activation_max) value = -activation_max;
+						if (current.activation == helper::activation_type::relu && value < 0) value = 0;
+						target[j] = static_cast<code_type>(value);
+					}
+					source = target;
+					target = target == buffers[0] ? buffers[1] : buffers[0];
+				}
+				for (size_t i = 0; i < layers.back().output_size; i++)
+				{
+					output[i] = source[i];
+				}
+				return true;
+			}
+
+			// Float in, float out convenience wrapper: quantise the input, run the integer forward
+			// pass and scale the output codes. Softmax models return probabilities here, while
+			// forward() returns raw logit codes.
+			std::vector<float> forward_pass(const std::vector<float> &inputs) const
+			{
+				std::vector<float> outputs;
+				if (layers.empty() || inputs.size() != input_size())
+				{
+					NEUTRON_CERR << "native_model: forward_pass got an input that does not match the model\n";
+					return outputs;
+				}
+				std::vector<code_type> quantised(input_size());
+				std::vector<code_type> codes(output_size());
+				std::vector<code_type> scratch(scratch_size());
+				quantise_input(inputs.data(), quantised.data());
+				if (!forward(quantised.data(), codes.data(), scratch.data()))
+				{
+					return outputs;
+				}
+				outputs.resize(output_size());
+				const float step = layers.back().output_scale;
+				for (size_t i = 0; i < outputs.size(); i++)
+				{
+					outputs[i] = static_cast<float>(codes[i]) * step;
+				}
+				if (softmax_output)
+				{
+					helper::softmax(outputs.data(), outputs.size(), outputs.data());
+				}
+				return outputs;
+			}
+
+		private:
+			// Same fixed-point requantisation as quantised_model: round with a half-shift for
+			// negatives as well as positives, then multiply and shift.
+			static accumulator_type requantise(accumulator_type accumulator, uint8_t pre_shift, multiplier_type multiplier, uint8_t post_shift)
+			{
+				accumulator_type value = accumulator;
+				if (pre_shift > 0)
+				{
+					value = (value + (static_cast<accumulator_type>(1) << (pre_shift - 1))) >> pre_shift;
+				}
+				value = value * static_cast<accumulator_type>(multiplier);
+				if (post_shift > 0)
+				{
+					value = (value + (static_cast<accumulator_type>(1) << (post_shift - 1))) >> post_shift;
+				}
+				return value;
+			}
+
+			std::vector<layer> layers;
+			float first_scale = 0.0f;
+			size_t widest = 0;
+			bool softmax_output = false;
+	};
+
+	using native_int4_model = native_model<4>;
+	using native_int8_model = native_model<8>;
+	using native_int16_model = native_model<16>;
+
 	// The floating formats float_model can keep its weights and activations in
 	enum class float_format : uint8_t
 	{
